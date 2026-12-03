@@ -21,11 +21,13 @@ const surfaceHeader = /* glsl */ `
   out float vCoverage;
   out vec4 vCell;
   out float vCollar;
+  out vec3 vSurface;
 
   void surface(vec3 point, vec3 normal, float coverage) {
     vNormal = normalize(normalMatrix * normal);
     vCoverage = coverage;
     gl_Position = projectionMatrix * modelViewMatrix * vec4(point, 1.0);
+    vSurface = mat3(modelViewMatrix)*point;
     vCell = vec4(0.0);
     vCollar = 0.0;
   }
@@ -49,7 +51,7 @@ const rippleField = /* glsl */ `
 
 export const sphereVertex = surfaceHeader + /* glsl */ `
   uniform vec3 uFieldAxis;
-  in vec2 aCell;
+  in vec3 aCell;
   in vec2 aSite;
 
   vec4 lattice(uvec4 k) {
@@ -79,35 +81,36 @@ export const sphereVertex = surfaceHeader + /* glsl */ `
     return vec4(mix(row.x,row.y,blend.y)-0.5, gradient*6.0*f*(1.0-f)*frequency);
   }
 
-  vec3 spherePoint(vec2 q, mat3 basis, vec3 needleAxis, float amplitude, mat2 turn, vec3 sampleAt, vec4 skin) {
-    vec3 d = normalize(basis * vec3(q, 1.0));
+  // Return both the drop radius and its derivative along the unit sphere.
+  vec4 dropRadius(vec3 d) {
+    vec3 ka = vec3(4.45,3.0,-3.65), kb = vec3(4.6,-3.4,3.8);
+    float a = dot(d,ka) + 0.41*uTravel, b = dot(d,kb) - 0.28*uTravel;
+    vec4 skin = 0.115*skinNoise(d,2.45) + 0.036*skinNoise(d,4.9) + 0.008*skinNoise(d,9.8);
+    vec3 side = normalize(vec3(-uFieldAxis.y,uFieldAxis.x,0.19) - 0.72*uFieldAxis);
+    float heel = max(0.0,dot(d,side)), back = max(0.0,-dot(d,uFieldAxis));
+    float radius = 1.105 + skin.x + 0.031*sin(a) + 0.019*cos(b)
+                 + 0.105*pow(heel,18.0) + 0.053*pow(back,13.0);
+    vec3 slope = skin.yzw + 0.031*cos(a)*ka - 0.019*sin(b)*kb
+               + 1.89*pow(heel,17.0)*side - 0.689*pow(back,12.0)*uFieldAxis;
+    vec2 uv = d.xy*0.92, e = vec2(2.0/112.0,0.0);
+    vec2 waterSlope = vec2(fieldAt(uv+e).x-fieldAt(uv-e).x, fieldAt(uv+e.yx).x-fieldAt(uv-e.yx).x);
+    float swell = 0.99 + 0.043*uLevel + 0.021*uMusic.x;
+    return vec4(radius*swell + 0.13*fieldAt(uv).x, slope*swell + vec3(waterSlope*(0.13*0.92/(2.0*e.x)),0.0));
+  }
 
-    float swell = sin(dot(d, vec3(4.45, 3.0, -3.65)) + uTravel * 0.41);
-    float fold = sin(dot(d, vec3(6.2, -5.5, 5.3)) - swell * 0.7 - uTravel * 0.37)
-               * sin(dot(d, vec3(3.6, 7.4, 4.1)) + uTravel * 0.29);
-    float ring = sin(dot(d, uFieldAxis) * 19.0 - uTravel * 2.15 - uResonance.z);
-    float wake = fieldAt(d.xy * 0.92).x;
-    float returnPole = max(0.0, -dot(d, uFieldAxis));
-    float radius = 1.102 + 0.029*swell + (0.012 + 0.009*uMusic.y)*fold
-                 + skin.x + dot(skin.yzw, d-sampleAt) + ring*(0.006*uMusic.y + 0.012*uKick)
-                 + 0.12*pow(returnPole, 24.0);
-    radius = radius * (1.0 + 0.10*uLevel + 0.05*uMusic.x) + 0.13*wake;
-
-    // Long, full-sided needles grow from a rounded collar. A softened triangular
-    // cross section gives each needle a distinct face in the strip light.
-    vec2 local = q / aSite.y;
-    float radial = length(local);
-    vec2 cut = (turn * local) * vec2(0.86, 1.03 + 0.18*aSite.x);
-    float plane = max(cut.x, -0.5*cut.x + 0.8660254*abs(cut.y));
-    float blade = mix(length(cut), 1.13*plane, 0.46);
-    float collar = 1.0 - smoothstep(0.76, 1.0, radial);
-    float shaft = max(0.0, 1.0 - blade*(0.68 + 0.32*blade)) * collar;
-    float h = amplitude * shaft;
-    vec3 bend = basis[0]*(aSite.x - 0.5) + basis[1]*sin(aSite.x*34.0 + uTravel*0.51);
-    float squeeze = 0.11*uResonance.x - 0.14*uKick;
-    vec3 bulk = d * radius * vec3(1.025 - 0.50 * squeeze, 0.955 + squeeze, 1.0 - 0.35 * squeeze);
-    bulk.x += 0.19 * d.y * d.y * uResonance.y;
-    return bulk + needleAxis*h + bend*h*shaft*(0.032 + 0.028*uResonance.z);
+  // The three gently rounded faces narrow to a lance. At the shared rim
+  // both the height and slope vanish, so reflections cross the foot smoothly.
+  float needleProfile(vec2 q, mat2 turn) {
+    float roundR = length(q);
+    vec2 cut = (turn*q)*vec2(0.72,1.02+0.41*aSite.x);
+    float m = sqrt(dot(cut,cut)+0.00004);
+    vec2 u = cut/m;
+    float threeFaces = u.x*(u.x*u.x - 3.0*u.y*u.y);
+    vec2 bevel = sqrt(cut*cut + 0.0009);
+    float facet = mix(m-0.0063,0.83*(bevel.x+bevel.y-0.06),0.30+0.35*aSite.x);
+    float r = mix(facet*(1.0+0.10*threeFaces),roundR,smoothstep(0.55,0.97,roundR));
+    float h = max(0.0,1.0-r);
+    return h*h/(0.24+0.76*h);
   }
 
   void main() {
@@ -117,33 +120,48 @@ export const sphereVertex = surfaceHeader + /* glsl */ `
     mat3 basis = mat3(tangent, cross(site, tangent), site);
     vec2 local = fieldAt(site.xy);
     vec3 trail = vec3(-uFieldAxis.y, uFieldAxis.x, 0.0);
-    vec3 axis = normalize(site + (0.66 + 0.28*uGrip)*uFieldAxis
-                  + trail*(0.14*local.x + 0.13*uResonance.y + 0.13*(aSite.x-0.5)));
     float alignment = dot(site, uFieldAxis);
-    float activation = smoothstep(0.60 - 0.07*uLevel - 0.09*uMusic.x - 0.10*uKick - 0.08*uGrip,
-                                  0.82, alignment + 0.20*local.x);
     float seed = aSite.x;
-    float height = 0.28 + 0.36*seed + 0.45*seed*seed + 1.52*pow(seed, 6.2);
+    vec3 fan = site - alignment*uFieldAxis;
+    vec3 axis = normalize((0.80+0.20*alignment+0.09*uGrip)*uFieldAxis
+                + (1.28+0.22*seed)*fan + trail*(0.12*local.x+0.12*uResonance.y+0.15*(seed-0.5)));
+    float activation = smoothstep(0.59-0.055*uLevel-0.055*uMusic.x-0.055*uKick-0.035*uGrip,
+                                  0.81, alignment+0.16*local.x);
+    float height = aCell.z;
     float response = 0.56 + 0.44*smoothstep(0.46,0.90,seed);
     float tension = 0.94 + response*(0.39*uGrip + 0.39*uLevel + 0.57*uMusic.x + 0.79*uKick + 0.16*uMusic.y);
     float flutter = 1.0 + (0.08 + 0.24*uResonance.z)*sin(uTravel*1.75 + seed*29.0 + alignment*4.7);
     float force = height*activation*tension*flutter * clamp(0.92 + 0.22*uResonance.x + 0.88*local.y, 0.70, 1.34);
 
-    vec2 q = aCell;
+    vec2 q = aCell.xy;
     float angle = 6.2831853*seed + 0.25*uResonance.y;
     float c = cos(angle), s = sin(angle);
     mat2 turn = mat2(c,s,-s,c);
-    vec3 sampleAt = normalize(basis*vec3(q, 1.0));
-    vec4 skin = 0.136*skinNoise(sampleAt, 2.65) + 0.052*skinNoise(sampleAt, 5.47)
-              + 0.014*skinNoise(sampleAt, 11.28);
-    vec2 e = vec2(0.001, 0.0);
-    vec3 point = spherePoint(q, basis, axis, force, turn, sampleAt, skin);
-    vec3 dx = spherePoint(q+e, basis, axis, force, turn, sampleAt, skin) - spherePoint(q-e, basis, axis, force, turn, sampleAt, skin);
-    vec3 dy = spherePoint(q+e.yx, basis, axis, force, turn, sampleAt, skin) - spherePoint(q-e.yx, basis, axis, force, turn, sampleAt, skin);
+    float inverseLength = inversesqrt(1.0+dot(q,q));
+    vec3 d = (basis*vec3(q,1.0))*inverseLength;
+    vec3 dqX = (basis[0]-d*dot(d,basis[0]))*inverseLength;
+    vec3 dqY = (basis[1]-d*dot(d,basis[1]))*inverseLength;
+    vec4 drop = dropRadius(d);
+    float squeeze = 0.055*uResonance.x-0.084*uKick;
+    vec3 shape = vec3(1.035-0.50*squeeze,0.97+squeeze,1.0-0.35*squeeze);
+    vec2 localQ = q/aSite.y, e = vec2(0.0035,0.0);
+    float shaft = needleProfile(localQ,turn);
+    vec2 slope = vec2(needleProfile(localQ+e,turn)-needleProfile(localQ-e,turn),
+                      needleProfile(localQ+e.yx,turn)-needleProfile(localQ-e.yx,turn))/(2.0*e.x*aSite.y);
+    vec3 bend = (basis[0]*(seed-0.5) + basis[1]*sin(34.0*seed+0.51*uTravel))*(0.036+0.024*uResonance.z);
+    float t = clamp(shaft/0.52,0.0,1.0);
+    float turnOut = t*t*(3.0-2.0*t);
+    vec3 direction = mix(site,axis,turnOut);
+    vec3 point = d*drop.x*shape + force*shaft*(direction+bend*shaft);
+    vec3 lift = force*(direction + shaft*(6.0/0.52)*t*(1.0-t)*(axis-site) + 2.0*bend*shaft);
+    vec3 dx = (dqX*drop.x+d*dot(drop.yzw,dqX))*shape+lift*slope.x;
+    vec3 dy = (dqY*drop.x+d*dot(drop.yzw,dqY))*shape+lift*slope.y;
+    point.x += 0.15*d.y*d.y*uResonance.y;
+    dx.x += 0.30*d.y*dqX.y*uResonance.y;
+    dy.x += 0.30*d.y*dqY.y*uResonance.y;
     surface(point, cross(dx, dy), 1.0);
     float r = length(q)/aSite.y;
     vCell.x = smoothstep(0.03, 0.36, force) * (1.0-smoothstep(0.64, 0.99, r));
-    vCell.yzw = normalize(normalMatrix*axis);
     vCollar = smoothstep(0.025,0.18,force)*smoothstep(0.19,0.55,r)*(1.0-smoothstep(0.69,0.98,r));
   }
 `;
@@ -152,7 +170,7 @@ export const edgeVertex = surfaceHeader + /* glsl */ `
   in vec3 normal;
   void main() {
     surface(position,normal,1.0);
-    vCell = vec4(0.30, normalize(-modelViewMatrix[1].xyz));
+    vCell.x = 0.30;
   }
 `;
 
@@ -278,12 +296,13 @@ export const cellsVertex = surfaceHeader + rippleField + /* glsl */ `
     float t = clamp((r-0.10)/0.90, 0.0, 1.0);
     float cap = 1.0 - t*t*(3.0-2.0*t);
     float capSlope = -6.0*t*(1.0-t)/0.90;
-    float hollow = (0.23 + 0.13*seed + 0.12*pressure) * exp(-9.0*r*r);
+    float wellWidth = 6.8+3.5*seed;
+    float hollow = mix(0.20+0.23*seed+0.10*pressure,0.075+0.055*seed,uMacro)*exp(-wellWidth*r*r);
     float profile = cap*(1.0-hollow);
-    float slope = (capSlope*(1.0-hollow) + cap*18.0*r*hollow) * (1.0 + breath*(1.0-2.0*original));
+    float slope = (capSlope*(1.0-hollow) + cap*2.0*wellWidth*r*hollow) * (1.0 + breath*(1.0-2.0*original));
     float thickness = aCellSlope.w * (0.28 + 0.20*seed + pressure + 0.15*uLevel
                                      + 0.16*uResonance.z*(0.5+0.5*sin(40.0*seed)))
-                                     * (0.42 + 0.58*cluster);
+                                     * (0.42 + 0.58*cluster)*(1.0-0.43*uMacro);
     float radius = body + thickness*profile;
     gradient += thickness*slope*aCellSlope.xyz;
     gradient -= d*dot(d, gradient);
@@ -355,46 +374,70 @@ export const liquidFragment = /* glsl */ `
   in vec3 vNormal;
   in vec4 vCell;
   in float vCollar;
+  in vec3 vSurface;
   out vec4 outColor;
 ` + studioLight + /* glsl */ `
+
+  // Intersect the reflected ray with a finite diffuser. Its white core and
+  // its softer surround leave a long blade at different points as it turns.
+  vec2 reflectedCard(vec3 ray, vec3 centre, vec2 size) {
+    vec3 axis = normalize(centre);
+    vec3 right = normalize(cross(vec3(0.0,1.0,0.0),axis));
+    float toward = dot(ray,axis);
+    float travel = dot(centre-vSurface,axis)/max(toward,0.01);
+    vec3 hit = vSurface + ray*max(travel,0.0) - centre;
+    vec2 uv = vec2(dot(hit,right),dot(hit,cross(axis,right)))/size;
+    vec2 inner = uv*vec2(2.7,1.2);
+    return smoothstep(0.01,0.22,toward)*smoothstep(0.0,0.21,travel)
+         * exp(-vec2(dot(uv,uv),dot(inner,inner)));
+  }
 
   float cellRadiance(vec3 n, vec3 ray) {
     float r = vCell.x;
     float seed = vCell.y;
     float face = smoothstep(-0.08, 0.76, vCell.z);
     float macro = smoothstep(0.31, 0.82, uMacro);
-    float side = smoothstep(-0.90, 0.78, ray.y - 0.52*ray.x);
-    float tint = 0.08 + 0.92*smoothstep(0.06, 0.87, seed);
+    float side = smoothstep(-0.85, 0.62, ray.y - 0.45*ray.x);
+    float tint = 0.11 + 0.89*smoothstep(0.16,0.85,seed);
 
     // Broad studio diffusion catches the shoulders of a face. Its centre
     // reflects the black opening in the lighting rig, and the seam stays wet.
-    float band = (r - (0.64 + 0.07*(seed-0.5))) / (0.36 - 0.07*macro);
-    float shoulder = exp(-band*band) * smoothstep(0.085, 0.51, r) * (1.0 - smoothstep(0.78, 1.02, r));
+    float band = (r - (0.63 + 0.11*(seed-0.5))) / (0.40+0.06*seed-0.07*macro);
+    float shoulder = exp(-band*band) * smoothstep(0.16, 0.60, r) * (1.0 - smoothstep(0.76, 1.02, r));
     float scrim = softbox(ray, normalize(vec3(-0.41, 0.55, 0.73)), vec2(0.71, 0.35));
-    float grey = shoulder * tint * (0.20 + 0.80*face) * (0.23 + 0.77*side);
-    float diffusion = grey * (0.39 + 0.16*scrim) * (1.0 - 0.67*macro) * (0.11 + 0.89*vCell.w);
+    float grey = shoulder * tint * (0.20 + 0.80*face) * (0.40 + 0.60*side);
+    float diffusion = grey*(0.38+0.12*scrim)*(0.065+0.935*vCell.w);
     float light = diffusion / (1.0 + 1.25*diffusion);
-    light += 0.28*shoulder*tint*face*vCell.w*stripCore(scrim);
+    light += 0.095*shoulder*tint*face*vCell.w*stripCore(scrim);
     // A smaller white card catches a few of the curved faces as the mass rolls.
     float card = softbox(ray, normalize(vec3(-0.34,0.32,0.88)), vec2(0.49,0.33));
     float litWall = shoulder*face*smoothstep(0.49,0.90,seed)*(0.16+0.84*vCell.w);
-    light += litWall*(0.19*card + 1.21*stripCore(card))*(1.0-0.42*macro);
+    light += litWall*(0.12*card + 0.19*stripCore(card));
+    // On the coarse shell a black flag occupies the centre of the reflected
+    // studio. The broad rectangular source grazes the rounded outside walls.
+    float wall = smoothstep(0.46,0.91,r)*(1.0-smoothstep(0.91,1.04,r));
+    float bounce = softbox(ray,normalize(vec3(-0.58,0.39,0.72)),vec2(1.14,0.53));
+    float plate = wall*(0.003+0.10*bounce*bounce+0.043*scrim)*(0.36+0.64*seed);
+    plate *= 0.32+0.68*smoothstep(0.012,0.080,plate);
+    light = mix(light,plate,macro);
     float seam = smoothstep(0.74, 0.95, r);
     float slit = softbox(ray, normalize(vec3(0.81, 0.31, -0.46)), vec2(0.23, 0.039))
                + softbox(ray, normalize(vec3(-0.68, 0.64, -0.36)), vec2(0.038, 0.20));
-    light += seam*(0.34*slit + 1.9*stripCore(slit));
+    light += seam*(0.28*slit + 1.75*stripCore(slit));
     float crease = (r-0.92)/(0.017 + fwidth(r));
     float seamCard = softbox(ray, normalize(vec3(-0.59, 0.46, 0.67)), vec2(0.34, 0.074))
                    + 0.68*softbox(ray, normalize(vec3(0.52, -0.19, 0.83)), vec2(0.062, 0.26));
     light += exp(-crease*crease)*(0.60*seamCard + 2.5*stripCore(seamCard));
     float rim = pow(1.0 - clamp(n.z, 0.0, 1.0), 3.8);
-    light += rim * (0.018 + 0.28*softbox(ray, normalize(vec3(-0.46, 0.36, -0.81)), vec2(1.20, 0.39)));
+    float sideCard = softbox(ray, normalize(vec3(-0.46,0.36,-0.81)), vec2(1.20,0.39));
+    light += rim*(0.013+(0.25+0.32*macro)*sideCard);
 
     // Limit the crown glint to one small reflection per cup, including when
     // a face turns away or its projected size drops below a pixel.
     float footprint = max(0.0001, fwidth(r));
-    float width = 0.015 + footprint;
-    float pin = exp(-r*r/(width*width)) * (0.015*0.015)/(width*width);
+    float sourceSize = mix(0.011,0.025,macro);
+    float width = sourceSize + footprint;
+    float pin = exp(-r*r/(width*width))*sourceSize*sourceSize/(width*width);
     float crown = softbox(ray, normalize(vec3(-0.10, 0.15, 0.98)), vec2(0.72, 0.67));
     light += pin * face * (0.08 + 2.7*crown);
     return 0.0010 + light;
@@ -414,23 +457,16 @@ export const liquidFragment = /* glsl */ `
     float edge = softbox(ray, top, vec2(0.82, 0.064));
     // One long white card on the camera side lights the flat side of a needle.
     // Black flags leave the opposite face and the belly of the drop in shadow.
-    vec3 card = normalize(vec3(0.51, 0.34, 0.79));
-    float key = softbox(ray, card, vec2(0.46, 0.79));
-    float core = softbox(ray, card, vec2(0.19, 0.69));
+    vec2 key = reflectedCard(ray,vec3(1.44,1.46,2.08),vec2(0.88,1.25));
+    vec2 strip = reflectedCard(ray,vec3(-1.54,1.90,-0.68),vec2(1.12,0.26));
     float shoulder = pow(max(0.0, dot(n, normalize(vec3(-0.44, 0.80, 0.39)))), 6.0);
-    // The long side of the card appears as a continuous line on a shaft.
-    // Project its half-vector onto the cross section to follow a tilting needle.
-    vec3 axis = normalize(vCell.yzw);
-    vec3 halfVector = normalize(normalize(vec3(-0.48,0.68,0.58)) + vec3(0.0,0.0,1.0));
-    vec3 across = halfVector - axis*dot(axis,halfVector);
-    float span = length(across);
-    float cosArc = max(0.0, dot(n, across)/max(span,0.001));
-    float glint = blade*smoothstep(0.42,0.88,span)*(0.057*pow(cosArc,17.0) + 1.12*pow(cosArc,75.0));
-    float topLight = fresnel*(0.29*ceiling + (0.13+0.26*blade)*edge + 2.0*stripCore(edge));
-    float needleLight = (0.032+0.58*blade)*(0.27*key + 0.54*core + 2.12*stripCore(core));
-    float collarCard = softbox(ray, normalize(vec3(-0.37,0.56,0.74)), vec2(0.63,0.19));
-    float collarLight = vCollar*(0.36*collarCard + 1.31*stripCore(collarCard));
-    float ink = 0.0012 + topLight + needleLight + collarLight + glint + (0.039+0.054*blade)*shoulder;
+    float topLight = fresnel*(0.23*ceiling + 0.12*edge + 1.18*stripCore(edge));
+    float needleLight = (0.005+0.62*blade)*(0.17*key.x + 2.4*stripCore(key.y)
+                       + 0.09*strip.x + 1.78*stripCore(strip.y));
+    float collarCard = softbox(ray, normalize(vec3(-0.37,0.56,0.74)), vec2(0.73,0.27));
+    float collarLight = vCollar*(0.44*collarCard + 1.46*stripCore(collarCard));
+    float floorBounce = 0.016*softbox(ray,normalize(vec3(-0.12,-0.70,-0.71)),vec2(1.18,0.30));
+    float ink = 0.0011 + topLight + needleLight + collarLight + floorBounce + (0.027+0.014*blade)*shoulder;
     outColor = vec4(exposeFilm(ink), 1.0);
   }
 `;
@@ -526,109 +562,157 @@ export const studioVertex = /* glsl */ `
   }
 `;
 
-export const studioFragment = /* glsl */ `
-  precision highp float;
-  uniform float uStudio;
-  in vec2 vScreen;
-  out vec4 outColor;
-` + filmEncoding + /* glsl */ `
-  void main() {
-    vec2 p = vScreen * vec2(0.83, 0.73) - vec2(-0.06, 0.14);
-    float vignette = dot(p, p);
-    float cloud = exp(-vignette * 1.68);
-    float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-    float glow = mix(0.017 + 0.033 * cloud, 0.619 + 0.090 * cloud, uStudio);
-    float grey = glow + (noise - 0.5) * 0.0037;
-    float light = grey < 0.04045 ? grey/12.92 : pow((grey+0.055)/1.055, 2.4);
-    // Alpha is silhouette coverage for the lens. The studio is always visible.
-    outColor = vec4(exposeFilm(light), 0.0);
+const studioExposure = /* glsl */ `
+  float grain() {
+    return fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(0.06711056,0.00583715))));
+  }
+
+  vec3 studioFilm(vec2 screen, float studio, bool sphereShot) {
+    vec2 p = screen*vec2(0.83,0.73) - vec2(-0.06,0.14);
+    float cloud = exp(-dot(p,p)*1.68);
+    float grey = mix(0.017+0.033*cloud,0.619+0.090*cloud,studio);
+    if (sphereShot) {
+      // The diffuser behind the suspended drop is broad and nearly uniform
+      // until the falloff at its four edges.
+      vec2 falloff = pow(abs(screen),vec2(8.0));
+      grey = 0.718 - dot(falloff,vec2(0.087,0.063));
+    }
+    grey += (grain()-0.5)*0.0037;
+    float light = grey < 0.04045 ? grey/12.92 : pow((grey+0.055)/1.055,2.4);
+    return exposeFilm(light);
   }
 `;
 
-export const lensFragment = /* glsl */ `
+export const studioFragment = /* glsl */ `
   precision highp float;
+  uniform float uStudio;
+  uniform bool uLayered;
+  in vec2 vScreen;
+  out vec4 outColor;
+` + filmEncoding + studioExposure + /* glsl */ `
+  void main() {
+    outColor = uLayered ? vec4(0.0) : vec4(studioFilm(vScreen,uStudio,false),0.0);
+  }
+`;
+
+const focusBands = /* glsl */ `
   uniform highp sampler2D uPicture;
   uniform highp sampler2D uDepth;
   uniform vec2 uPixel;
   uniform float uFocus;
   uniform float uAperture;
   uniform bool uSoftenSilhouette;
+
+  // Distances are in film pixels at a 900-pixel image height.
+  const float middleRadius = 4.8;
+  const float wideRadius = 16.5;
+
+  vec3 focusWeights(float depth, vec2 uv) {
+    float z = 16.9 - 54.9*depth;
+    float focusPlane = uFocus;
+    if (uSoftenSilhouette) focusPlane += dot(uv-0.5,vec2(-0.78,0.34));
+    float miss = max(0.0,abs(z-focusPlane) - (uSoftenSilhouette ? 0.17 : 0.12));
+    float blur = (uSoftenSilhouette ? 0.4 : 2.45) + uAperture*(uSoftenSilhouette ? 12.6 : 6.8)*miss;
+    float sharp = 1.0-smoothstep(0.55,middleRadius,blur);
+    float wide = smoothstep(middleRadius,wideRadius,blur);
+    return vec3(sharp,1.0-sharp-wide,wide);
+  }
+`;
+
+// Downsample premultiplied radiance and coverage independently for each blur
+// radius. A needle in focus contributes nothing to the wide aperture image.
+export const defocusFragment = /* glsl */ `
+  precision highp float;
+  precision highp int;
+  layout(location=0) out vec4 middle;
+  layout(location=1) out vec4 wide;
+` + focusBands + /* glsl */ `
+  void main() {
+    ivec2 origin = 2*ivec2(gl_FragCoord.xy);
+    ivec2 limit = textureSize(uPicture,0)-1;
+    middle = vec4(0.0);
+    wide = vec4(0.0);
+    for (int j=0; j<2; j++) for (int i=0; i<2; i++) {
+      ivec2 p = min(origin+ivec2(i,j),limit);
+      vec4 film = texelFetch(uPicture,p,0);
+      float depth = texelFetch(uDepth,p,0).x;
+      vec3 weights = focusWeights(depth,(vec2(p)+0.5)*uPixel);
+      middle += 0.25*film*weights.y;
+      wide += 0.25*film*weights.z;
+    }
+  }
+`;
+
+export const lensFragment = /* glsl */ `
+  precision highp float;
+  uniform highp sampler2D uMiddle;
+  uniform highp sampler2D uWide;
+  uniform float uStudio;
+  uniform bool uLayered;
   in vec2 vScreen;
   out vec4 outColor;
-` + filmEncoding + /* glsl */ `
+` + filmEncoding + studioExposure + focusBands + /* glsl */ `
+  // An apodized circular aperture. The footprint of each sample is filtered
+  // before summation to give even a subpixel glint a continuous falloff.
+  vec4 blurLayer(highp sampler2D layer, vec2 uv, vec2 radius, float lod) {
+    vec2 x = vec2(radius.x,0.0), y = vec2(0.0,radius.y);
+    vec4 c = 0.16*textureLod(layer,uv,lod);
+    c += 0.112*(textureLod(layer,uv+0.47*x,lod)+textureLod(layer,uv-0.47*x,lod)
+               +textureLod(layer,uv+0.47*y,lod)+textureLod(layer,uv-0.47*y,lod));
+    vec2 a = 0.53*(x+y), b = 0.53*(x-y);
+    c += 0.068*(textureLod(layer,uv+a,lod)+textureLod(layer,uv-a,lod)
+               +textureLod(layer,uv+b,lod)+textureLod(layer,uv-b,lod));
+    c += 0.030*(textureLod(layer,uv+x,lod)+textureLod(layer,uv-x,lod)
+               +textureLod(layer,uv+y,lod)+textureLod(layer,uv-y,lod));
+    return c;
+  }
+
+  vec3 layeredFilm(vec2 uv, float depth) {
+    vec4 source = textureLod(uPicture,uv,0.0);
+    vec4 sharp = source*focusWeights(depth,uv).x;
+    if (sharp.a >= 1.0) return sharp.rgb;
+    vec2 scale = vec2(textureSize(uPicture,0))/(2.0*vec2(textureSize(uMiddle,0)));
+    vec2 filmPixel = vec2(uPixel.x/uPixel.y,1.0)*scale/900.0;
+    float pixelsPerUnit = 0.5/(900.0*uPixel.y);
+    vec4 soft = blurLayer(uMiddle,uv*scale,filmPixel*middleRadius,log2(max(1.0,0.66*middleRadius*pixelsPerUnit)))
+              + blurLayer(uWide,uv*scale,filmPixel*wideRadius,log2(max(1.0,0.66*wideRadius*pixelsPerUnit)));
+    // Defocus changes the silhouette's coverage. Well inside it, fluctuations
+    // in the relative band weights must never open a hole onto the backdrop.
+    float surrounding = textureLod(uPicture,uv,log2(max(1.0,3.3*wideRadius*pixelsPerUnit))).a;
+    float interior = source.a*smoothstep(0.90,0.998,surrounding);
+    float coverage = mix(min(1.0,sharp.a+soft.a),1.0,interior);
+    vec3 softColour = soft.a > 0.0001 ? soft.rgb/soft.a : source.rgb/max(0.0001,source.a);
+    return sharp.rgb + (coverage-sharp.a)*softColour + (1.0-coverage)*studioFilm(vScreen,uStudio,uSoftenSilhouette);
+  }
 
   const vec2 pupil[10] = vec2[10](
-    vec2(-0.41, -0.12), vec2(0.44, 0.15), vec2(0.17, -0.55), vec2(-0.16, 0.57),
-    vec2(-0.73, 0.44), vec2(0.77, -0.35), vec2(-0.62, -0.72), vec2(0.59, 0.70),
-    vec2(0.98, 0.09), vec2(-0.22, 0.94)
+    vec2(-0.41,-0.12),vec2(0.44,0.15),vec2(0.17,-0.55),vec2(-0.16,0.57),
+    vec2(-0.73,0.44),vec2(0.77,-0.35),vec2(-0.62,-0.72),vec2(0.59,0.70),
+    vec2(0.98,0.09),vec2(-0.22,0.94)
   );
 
-  float circleOfConfusion(float depth, vec2 uv) {
-    float z = 16.9 - 54.9 * depth;
-    if (uSoftenSilhouette) {
-      float focusPlane = uFocus + dot(uv-0.5, vec2(-1.15,0.39));
-      float offset = z-focusPlane;
-      float miss = max(0.0, abs(offset)-0.15);
-      float falloff = mix(14.8, 12.6, smoothstep(-0.25,0.25,offset));
-      return 0.42 + uAperture*min(20.0, falloff*miss);
-    }
-    float defocus = depth < 0.999 ? min(1.45, abs(z - uFocus)) : 0.16;
-    return (0.34 + 6.6 * defocus) * uAperture + 1.6*uAperture*uAperture*uAperture;
-  }
-
-  // Continue the foreground focus distance just outside its silhouette. Both
-  // sides of a soft edge then use the same aperture, including on a thin tip.
-  // The studio has zero coverage, so empty background costs one mip lookup.
-  float silhouetteRadius(vec2 uv, vec2 filmPixel) {
-    float radius = 0.42 + 20.0*uAperture;
-    float lod = log2(max(1.0, 2.0*radius*filmPixel.y/uPixel.y));
-    if (textureLod(uPicture,uv,lod).a < 0.001) return 0.0;
-    const vec2 compass[8] = vec2[8](vec2(1,0),vec2(-1,0),vec2(0,1),vec2(0,-1),
-      vec2(0.707,0.707),vec2(-0.707,0.707),vec2(0.707,-0.707),vec2(-0.707,-0.707));
-    float sum = 0.0, weight = 0.0;
-    for (int ring=0; ring<3; ring++) {
-      float span = radius*(ring==0 ? 0.09 : ring==1 ? 0.34 : 0.71);
-      for (int i=0; i<8; i++) {
-        vec2 at = uv + compass[i]*span*filmPixel;
-        float depth = texture(uDepth,at).x;
-        if (depth < 0.999) {
-          float local = circleOfConfusion(depth,at);
-          float w = smoothstep(span-1.25,span+0.75,local)/(0.85+span*span);
-          sum += w*local;
-          weight += w;
-        }
-      }
-    }
-    return sum/max(weight,0.00001);
-  }
-
   void main() {
-    vec2 uv = 0.5 + 0.5 * vScreen;
-    float depth = texture(uDepth, uv).x;
-    vec2 filmPixel = vec2(uPixel.x/uPixel.y,1.0)/900.0;
-    float blur = uSoftenSilhouette && depth >= 0.999
-               ? silhouetteRadius(uv,filmPixel) : circleOfConfusion(depth,uv);
-    if (blur <= 0.0) {
-      outColor = vec4(vec3(displayFilm(texture(uPicture,uv).rgb)),1.0);
+    vec2 uv = 0.5+0.5*vScreen;
+    float depth = texture(uDepth,uv).x;
+    if (uLayered) {
+      float grey = displayFilm(layeredFilm(uv,depth)) + (grain()-0.5)*(0.80/255.0);
+      outColor = vec4(vec3(grey),1.0);
       return;
     }
+    // The water shot uses its original shallow aperture.
+    float defocus = depth < 0.999 ? min(1.45,abs(16.9-54.9*depth-uFocus)) : 0.16;
+    float blur = (0.34+6.6*defocus)*uAperture + 1.6*uAperture*uAperture*uAperture;
+    vec2 filmPixel = vec2(uPixel.x/uPixel.y,1.0)/900.0;
     vec2 radius = filmPixel*blur;
-    // Prefilter a tap's footprint so a small out-of-focus highlight becomes
-    // one soft spot rather than a visible copy at each aperture sample.
-    float footprint = uSoftenSilhouette ? 0.63 : 0.49;
-    float lod = log2(max(1.0, footprint*radius.y/uPixel.y));
-    vec3 light = textureLod(uPicture, uv, lod).rgb * 2.0;
+    float lod = log2(max(1.0,0.49*radius.y/uPixel.y));
+    vec3 light = textureLod(uPicture,uv,lod).rgb*2.0;
     float halo = 0.0;
-
-    for (int i = 0; i < 10; i++) {
-      vec2 tap = pupil[i];
-      light += textureLod(uPicture, uv + tap * radius, lod).rgb;
-      vec2 bloomRadius = vec2(uPixel.x / uPixel.y, 1.0) * (3.8 / 900.0);
-      halo += texture(uPicture, uv + bloomRadius * tap).b;
+    for (int i=0; i<10; i++) {
+      light += textureLod(uPicture,uv+pupil[i]*radius,lod).rgb;
+      halo += texture(uPicture,uv+filmPixel*3.8*pupil[i]).b;
     }
-
     vec3 film = light/12.0;
     film.b += 0.007*halo;
-    outColor = vec4(vec3(displayFilm(film)), 1.0);
+    outColor = vec4(vec3(displayFilm(film)),1.0);
   }
 `;

@@ -16,6 +16,7 @@ const surfaceHeader = /* glsl */ `
   uniform vec3 uResonance;
   uniform float uTravel;
   uniform float uMacro;
+  uniform bool uHD;
 
   in vec3 position;
   out vec3 vNormal;
@@ -60,7 +61,7 @@ export const sphereVertex = surfaceHeader + /* glsl */ `
   uniform vec4 uPointerPole;  // Bearing and reach of the cursor field, and its strength.
   uniform float uRadialField; // Persists through gaps between notes.
   uniform vec4 uBursts[2];   // Camera-space poles and their onset/release envelopes.
-  in vec3 aCell;
+  in vec4 aCell;  // Cell coordinates and height; w is axial distance on a corner tip, or -1.
   in vec3 aSite;  // Seed, foot radius, and radial reach during playback.
 
   vec4 lattice(uvec4 k) {
@@ -95,6 +96,7 @@ export const sphereVertex = surfaceHeader + /* glsl */ `
     vec3 ka = vec3(4.45,3.0,-3.65), kb = vec3(4.6,-3.4,3.8);
     float a = dot(d,ka) + 0.41*uTravel, b = dot(d,kb) - 0.28*uTravel;
     vec4 skin = 0.115*skinNoise(d,2.45) + 0.036*skinNoise(d,4.9) + 0.008*skinNoise(d,9.8);
+    if (uHD) skin += 0.0025*skinNoise(d,16.8);
     vec3 side = normalize(vec3(-uFieldAxis.y,uFieldAxis.x,0.19) - 0.72*uFieldAxis);
     float heel = max(0.0,dot(d,side)), back = max(0.0,-dot(d,uFieldAxis));
     float radius = 1.105 + skin.x + 0.031*sin(a) + 0.019*cos(b)
@@ -120,6 +122,42 @@ export const sphereVertex = surfaceHeader + /* glsl */ `
     float r = mix(facet*(1.0+0.10*threeFaces),roundR,smoothstep(0.55,0.97,roundR));
     float h = max(0.0,1.0-r);
     return h*h/(0.24+0.76*h);
+  }
+
+  void cornerTip(vec3 skin, vec3 apex) {
+    vec3 base = (modelViewMatrix*vec4(skin,1.0)).xyz;
+    vec3 tip = (modelViewMatrix*vec4(apex,1.0)).xyz;
+    vec3 shaft = tip-base;
+    float side = shaft.x < 0.0 ? -1.0 : 1.0;
+    vec2 lensScale = vec2(projectionMatrix[0][0],projectionMatrix[1][1]);
+    float z = tip.z + 0.35*clamp(shaft.z,-1.0,1.0);
+    vec3 rim = vec3(-z*1.09*vec2(side,1.0)/lensScale,z);
+    vec3 toward = rim-base;
+    float progress = dot(shaft,toward)/dot(toward,toward);
+    float alignment = dot(shaft,toward)/max(0.0001,length(shaft)*length(toward));
+    vec3 jointView = mix(base,tip,0.967);
+    vec2 screen = abs(jointView.xy*lensScale/jointView.z);
+    float visibleJoint = 1.0-smoothstep(0.93,1.0,max(screen.x,screen.y));
+    float contact = visibleJoint*smoothstep(0.88,0.98,alignment)*smoothstep(0.42,0.76,progress)
+                  * (1.0-smoothstep(0.98,1.10,progress));
+    if (contact <= 0.0) {
+      gl_Position = vec4(2.0,2.0,2.0,1.0);
+      return;
+    }
+    // Overlap the last few percent of the real shaft. The return taper widens
+    // towards its offscreen root, so there is a single continuous silhouette.
+    vec3 joint = mix(skin,apex,0.967);
+    vec3 toRim = inverse(mat3(modelViewMatrix))*(rim-jointView);
+    float span = max(0.0001,length(toRim));
+    vec3 axis = toRim/span;
+    vec3 ref = abs(axis.z) < 0.9 ? vec3(0,0,1) : vec3(0,1,0);
+    vec3 tangent = normalize(cross(ref,axis));
+    vec3 radial = aCell.x*tangent + aCell.y*cross(axis,tangent);
+    float t = aCell.w;
+    float width = contact*(0.006 + t*(0.11+0.10*t));
+    vec3 point = joint + t*toRim + width*radial;
+    surface(point,radial-axis*(contact*(0.11+0.20*t)/span),1.0);
+    vCell.x = 0.68;
   }
 
   void main() {
@@ -174,49 +212,52 @@ export const sphereVertex = surfaceHeader + /* glsl */ `
     // longest blades frame a fan of shorter tips even over the front face.
     vec3 handAxis = normalize((0.84+0.16*toward+0.10*uGrip)*pole + (1.15+0.30*seed)*across);
     float extension = length(uPointerPole.xyz) + 0.17*uGrip;
-    float reach = extension*(0.08 + 0.73*height + 0.35*max(0.0,height-0.90));
-    float crownWeight = 1.0-sound*(uBursts[0].w+uBursts[1].w);
-    vec3 displacement = mix(crownAxis*crown*crownWeight,handAxis*reach,nearHand);
+    float reach = extension*(0.09+max(0.77*height,0.97*aSite.z)+0.32*max(0.0,height-0.90));
+    float crownWeight = (1.0-uPointerPole.w)*(1.0-sound*(uBursts[0].w+uBursts[1].w));
+    vec3 displacement = crownAxis*crown*crownWeight + handAxis*reach*nearHand;
     displacement += radialAxis*radial*(1.0-0.50*nearHand);
     float force = length(displacement);
-    vec3 axis = displacement/max(force,0.00001);
-
-    vec2 q = aCell.xy;
-    float angle = 6.2831853*seed + 0.25*uResonance.y;
-    float c = cos(angle), s = sin(angle);
-    mat2 turn = mat2(c,s,-s,c);
+    vec2 q = aCell.w < 0.0 ? aCell.xy : vec2(0.0);
     float inverseLength = inversesqrt(1.0+dot(q,q));
     vec3 d = (basis*vec3(q,1.0))*inverseLength;
     vec3 dqX = (basis[0]-d*dot(d,basis[0]))*inverseLength;
     vec3 dqY = (basis[1]-d*dot(d,basis[1]))*inverseLength;
     vec4 drop = dropRadius(d);
+    vec3 skin = d*drop.x*shape;
+    vec3 dx = (dqX*drop.x+d*dot(drop.yzw,dqX))*shape;
+    vec3 dy = (dqY*drop.x+d*dot(drop.yzw,dqY))*shape;
+    skin.x += 0.15*d.y*d.y*uResonance.y;
+    dx.x += 0.30*d.y*dqX.y*uResonance.y;
+    dy.x += 0.30*d.y*dqY.y*uResonance.y;
+    // All vertices of a resting site take the same path. It only needs the
+    // skin normal, so skip the five faceted profile evaluations there.
+    if (force < 0.00001) {
+      if (aCell.w < 0.0) surface(skin,cross(dx,dy),1.0);
+      else gl_Position = vec4(2.0,2.0,2.0,1.0);
+      return;
+    }
+    vec3 axis = displacement/force;
+    float angle = 6.2831853*seed + 0.25*uResonance.y;
+    float c = cos(angle), s = sin(angle);
+    mat2 turn = mat2(c,s,-s,c);
     vec2 localQ = q/aSite.y, e = vec2(0.0035,0.0);
     float shaft = needleProfile(localQ,turn);
-    vec2 slope = vec2(needleProfile(localQ+e,turn)-needleProfile(localQ-e,turn),
-                      needleProfile(localQ+e.yx,turn)-needleProfile(localQ-e.yx,turn))/(2.0*e.x*aSite.y);
     vec3 bend = (basis[0]*(seed-0.5) + basis[1]*sin(34.0*seed+0.51*uTravel))*(0.036+0.024*uResonance.z);
     float foot = 1.0-shaft;
     vec3 shoulder = 0.21*(site-axis);
     vec3 offset = shaft*(axis + bend*shaft) + shoulder*(1.0-foot*foot*foot*foot);
-    vec3 point = d*drop.x*shape + force*offset;
+    vec3 point = skin + force*offset;
+    if (aCell.w >= 0.0) {
+      cornerTip(skin,point);
+      return;
+    }
+    vec2 slope = vec2(needleProfile(localQ+e,turn)-needleProfile(localQ-e,turn),
+                      needleProfile(localQ+e.yx,turn)-needleProfile(localQ-e.yx,turn))/(2.0*e.x*aSite.y);
     vec3 lift = force*(axis + 2.0*bend*shaft + 4.0*foot*foot*foot*shoulder);
-    vec3 dx = (dqX*drop.x+d*dot(drop.yzw,dqX))*shape+lift*slope.x;
-    vec3 dy = (dqY*drop.x+d*dot(drop.yzw,dqY))*shape+lift*slope.y;
-    point.x += 0.15*d.y*d.y*uResonance.y;
-    dx.x += 0.30*d.y*dqX.y*uResonance.y;
-    dy.x += 0.30*d.y*dqY.y*uResonance.y;
-    surface(point, cross(dx, dy), 1.0);
+    surface(point,cross(dx+lift*slope.x,dy+lift*slope.y),1.0);
     float r = length(q)/aSite.y;
     vCell.x = smoothstep(0.03, 0.36, force) * (1.0-smoothstep(0.64, 0.99, r));
     vCollar = smoothstep(0.025,0.18,force)*smoothstep(0.19,0.55,r)*(1.0-smoothstep(0.69,0.98,r));
-  }
-`;
-
-export const edgeVertex = surfaceHeader + /* glsl */ `
-  in vec3 normal;
-  void main() {
-    surface(position,normal,1.0);
-    vCell.x = 0.30;
   }
 `;
 
@@ -574,6 +615,7 @@ export const liquidFragment = /* glsl */ `
 
 export const waterFragment = /* glsl */ `
   precision highp float;
+  uniform bool uHD;
   uniform mat3 normalMatrix;
   uniform vec2 uCrest;
   uniform vec3 uMusic;
@@ -647,6 +689,10 @@ export const waterFragment = /* glsl */ `
     vec2 slopes = capillary(k1, dot(k1,p) + 1.15*bend - 1.78*uTravel, 0.0029 + 0.0027*uMusic.y)
                 + fine*capillary(k2, dot(k2,p) - 1.53*bend - 2.34*uTravel, 0.0011 + 0.0015*uMusic.z)
                 + fine*capillary(k3, dot(k3,p) + 2.11*bend + 3.38*uTravel, 0.0004 + 0.0008*uMusic.z);
+    if (uHD) {
+      vec2 fineWave = vec2(-7.6,28.3);
+      slopes += fine*capillary(fineWave,dot(fineWave,p)-1.63*bend-3.84*uTravel,0.00025+0.00055*uMusic.z);
+    }
     vec3 localN = poolNormal();
     localN = normalize(localN - vec3(uWaterMotion*slopes*localN.z*smoothstep(0.15,0.80,localN.z), 0.0));
     vec3 n = normalize(normalMatrix*localN);
@@ -722,17 +768,11 @@ export const studioFragment = /* glsl */ `
   }
 `;
 
-const apertureSettings = /* glsl */ `
+const focusBands = /* glsl */ `
   uniform vec2 uPixel;
+  uniform bool uHD;
   uniform bool uSoftenSilhouette;
-
-  // Distances are in film pixels at a 900-pixel image height.
-  vec2 apertureRadii() {
-    return uSoftenSilhouette ? vec2(4.6,13.6) : vec2(4.8,16.5);
-  }
-`;
-
-const focusBands = apertureSettings + /* glsl */ `
+  uniform vec2 uRadii;  // Film pixels at a 900-pixel image height.
   uniform highp sampler2D uPicture;
   uniform highp sampler2D uDepth;
   uniform float uFocus;
@@ -768,10 +808,9 @@ const focusBands = apertureSettings + /* glsl */ `
   }
 
   vec3 focusWeights(float coc) {
-    float blur = uSoftenSilhouette ? abs(coc) : sqrt(coc*coc+4.0);
-    vec2 radii = apertureRadii();
-    float sharp = 1.0-smoothstep(0.45,radii.x,blur);
-    float wide = smoothstep(radii.x,radii.y,blur);
+    float blur = uSoftenSilhouette || uHD ? abs(coc) : sqrt(coc*coc+4.0);
+    float sharp = 1.0-smoothstep(0.45,uRadii.x,blur);
+    float wide = smoothstep(uRadii.x,uRadii.y,blur);
     return vec3(sharp,1.0-sharp-wide,wide);
   }
 `;
@@ -793,6 +832,7 @@ export const defocusFragment = /* glsl */ `
     for (int j=0; j<2; j++) for (int i=0; i<2; i++) {
       ivec2 p = min(origin+ivec2(i,j),limit);
       vec4 film = texelFetch(uPicture,p,0);
+      if (film.a == 0.0) continue;
       float depth = filmDepth(p,film.a);
       float coc = signedDefocus(depth,(vec2(p)+0.5)*uPixel);
       vec3 weights = focusWeights(coc);
@@ -807,39 +847,79 @@ export const defocusFragment = /* glsl */ `
   }
 `;
 
-export const apertureFragment = /* glsl */ `
+export const aperturePairs = 24;
+const apertureFilter = /* glsl */ `
   precision highp float;
-  uniform highp sampler2D uFarMiddle;
-  uniform highp sampler2D uFarWide;
-  uniform highp sampler2D uNearMiddle;
-  uniform highp sampler2D uNearWide;
-  layout(location=0) out vec4 farFilm;
-  layout(location=1) out vec4 nearFilm;
-` + apertureSettings + /* glsl */ `
-  // An apodized circular aperture. The footprint of each sample is filtered
-  // before summation to give even a subpixel glint a continuous falloff.
-  vec4 blurLayer(highp sampler2D layer, vec2 uv, vec2 radius, float lod) {
-    vec2 x = vec2(0.65*radius.x,0.0), y = vec2(0.0,0.65*radius.y);
-    vec2 a = 0.7071*(x+y), b = 0.7071*(x-y);
-    vec4 c = 0.20*textureLod(layer,uv,lod);
-    c += 0.10*(textureLod(layer,uv+x,lod)+textureLod(layer,uv-x,lod)
-              +textureLod(layer,uv+y,lod)+textureLod(layer,uv-y,lod));
-    c += 0.10*(textureLod(layer,uv+a,lod)+textureLod(layer,uv-a,lod)
-              +textureLod(layer,uv+b,lod)+textureLod(layer,uv-b,lod));
-    return c;
+  const int taps = ${aperturePairs+1};
+  struct Exposure { vec4 far; vec4 near; float mask; };
+  float readMask(highp sampler2D mask, vec2 uv);
+
+  void gather(inout Exposure sum, highp sampler2D far, highp sampler2D near,
+              highp sampler2D mask, vec2 uv, float weight) {
+    sum.far += weight*texture(far,uv);
+    sum.near += weight*texture(near,uv);
+    sum.mask += weight*readMask(mask,uv);
   }
 
+  Exposure filterBand(highp sampler2D far, highp sampler2D near, highp sampler2D mask,
+                      vec2 kernel[taps], vec2 uv, vec2 stepUV) {
+    Exposure sum = Exposure(vec4(0.0),vec4(0.0),0.0);
+    gather(sum,far,near,mask,uv,kernel[0].y);
+    for (int i=1; i<taps; i++) {
+      vec2 tap = kernel[i];
+      if (tap.y == 0.0) break;
+      gather(sum,far,near,mask,uv+tap.x*stepUV,tap.y);
+      gather(sum,far,near,mask,uv-tap.x*stepUV,tap.y);
+    }
+    return sum;
+  }
+`;
+
+export const apertureRowsFragment = apertureFilter + /* glsl */ `
+  uniform highp sampler2D uFar, uNear, uPicture;
+  uniform vec2 uKernel[taps];
+  uniform vec2 uPixel;
+  layout(location=0) out vec4 farFilm;
+  layout(location=1) out vec4 nearFilm;
+  layout(location=2) out vec4 coverage;
+
+  float readMask(highp sampler2D mask, vec2 uv) {
+    // Reconstruct the same 2x2 footprints used by the layer split, including
+    // the last column of an odd-sized film. Each lookup averages four source pixels.
+    vec2 p = uv*vec2(textureSize(uFar,0));
+    float column = p.x-0.5;
+    vec2 left = vec2(2.0*floor(column)+1.0,2.0*p.y)*uPixel;
+    float a = textureLod(mask,left,0.0).a;
+    float b = textureLod(mask,left+vec2(2.0*uPixel.x,0.0),0.0).a;
+    return mix(a,b,fract(column));
+  }
   void main() {
-    vec2 size = vec2(textureSize(uFarMiddle,0));
+    vec2 size = vec2(textureSize(uFar,0));
+    Exposure row = filterBand(uFar,uNear,uPicture,uKernel,gl_FragCoord.xy/size,vec2(1.0/size.x,0.0));
+    farFilm = row.far;
+    nearFilm = row.near;
+    coverage = vec4(row.mask,0.0,0.0,1.0);
+  }
+`;
+
+export const apertureFragment = apertureFilter + /* glsl */ `
+  uniform highp sampler2D uFarMiddle, uNearMiddle, uMaskMiddle;
+  uniform highp sampler2D uFarWide, uNearWide, uMaskWide;
+  uniform vec2 uMiddle[taps], uWide[taps];
+  layout(location=0) out vec4 farFilm;
+  layout(location=1) out vec4 nearFilm;
+  layout(location=2) out vec4 coverage;
+  float readMask(highp sampler2D mask, vec2 uv) { return texture(mask,uv).r; }
+  void main() {
+    vec2 size = vec2(textureSize(uFarWide,0));
     vec2 uv = gl_FragCoord.xy/size;
-    vec2 radii = apertureRadii();
-    vec2 radiusInTexels = radii*(0.5/(900.0*uPixel.y));
-    vec2 lod = log2(max(vec2(1.0),0.84*radiusInTexels));
-    vec2 middle = radiusInTexels.x/size, wide = radiusInTexels.y/size;
-    vec4 front = blurLayer(uNearMiddle,uv,middle,lod.x) + blurLayer(uNearWide,uv,wide,lod.y);
-    vec4 back = blurLayer(uFarMiddle,uv,middle,lod.x) + blurLayer(uFarWide,uv,wide,lod.y);
+    vec2 vertical = vec2(0.0,1.0/size.y);
+    Exposure mid = filterBand(uFarMiddle,uNearMiddle,uMaskMiddle,uMiddle,uv,vertical);
+    Exposure wide = filterBand(uFarWide,uNearWide,uMaskWide,uWide,uv,vertical);
+    vec4 front = mid.near+wide.near, back = mid.far+wide.far;
     nearFilm = front/max(1.0,front.a);
     farFilm = back/max(1.0,back.a);
+    coverage = vec4(mid.mask,wide.mask,0.0,1.0);
   }
 `;
 
@@ -847,6 +927,7 @@ export const lensFragment = /* glsl */ `
   precision highp float;
   uniform highp sampler2D uFarFilm;
   uniform highp sampler2D uNearFilm;
+  uniform highp sampler2D uMasks;
   uniform float uStudio;
   uniform bool uLayered;
   in vec2 vScreen;
@@ -867,26 +948,28 @@ export const lensFragment = /* glsl */ `
     return sum;
   }
 
-  vec3 layeredFilm(vec2 uv, float depth, vec4 source) {
-    float coc = signedDefocus(depth,uv);
-    vec4 sharp = source*focusWeights(coc).x;
-    if (!uSoftenSilhouette) sharp = cellFocus(ivec2(gl_FragCoord.xy),sharp);
-    vec2 coords = gl_FragCoord.xy/(2.0*vec2(textureSize(uFarFilm,0)));
+  vec3 layeredFilm(ivec2 p, vec2 uv, float depth, vec4 source) {
+    vec2 coords = (vec2(p)+0.5)/(2.0*vec2(textureSize(uFarFilm,0)));
     vec4 front = texture(uNearFilm,coords);
     vec4 back = texture(uFarFilm,coords);
-    vec2 radii = apertureRadii();
+    vec3 studio = studioFilm(vScreen,uStudio,uSoftenSilhouette);
+    if ((uSoftenSilhouette || uHD) && source.a+front.a+back.a == 0.0) return studio;
+    float coc = signedDefocus(depth,uv);
+    vec3 weights = focusWeights(coc);
+    vec4 sharp = source*weights.x;
+    if (!uSoftenSilhouette && !uHD) sharp = cellFocus(p,sharp);
     float farCoverage = min(1.0-sharp.a,back.a);
-    float coverage = sharp.a+farCoverage;
-    vec3 covered = sharp.rgb + back.rgb*(farCoverage/max(0.0001,back.a));
-    // The colour hidden by a near blade is unknown. Inside the drop extend
-    // the underlying film into the gap; at the silhouette use the studio.
-    float support = clamp(abs(coc),radii.x,radii.y);
-    vec4 surround = textureLod(uPicture,uv,log2(max(1.0,support/(900.0*uPixel.y))));
-    vec3 fill = mix(surround.rgb/max(0.0001,surround.a),covered/max(0.0001,coverage),
-                    smoothstep(0.01,0.12,coverage));
-    vec3 background = mix(studioFilm(vScreen,uStudio,uSoftenSilhouette),fill,smoothstep(0.90,0.998,surround.a));
-    vec3 behind = covered + (1.0-coverage)*background;
-    return front.rgb + (1.0-front.a)*behind;
+    float baseWeight = sharp.a+farCoverage;
+    vec3 base = sharp.rgb + back.rgb*(farCoverage/max(0.0001,back.a));
+    // A change of focus inside the drop must still cover the backdrop.
+    // Across an isolated blade the full silhouette and its radiance have
+    // the same Gaussian footprint, including at the edge of the sharp source.
+    vec2 masks = texture(uMasks,coords).rg;
+    float gathered = weights.x*source.a + dot(weights.yz,masks);
+    float coverage = min(1.0,max(front.a+baseWeight,source.a*gathered));
+    vec3 fill = front.a > 0.0 ? front.rgb/max(front.a,0.0001) : source.rgb/max(source.a,0.0001);
+    vec3 behind = mix(fill,base/max(baseWeight,0.0001),smoothstep(0.0,0.035,baseWeight));
+    return front.rgb + (coverage-front.a)*behind + (1.0-coverage)*studio;
   }
 
   const vec2 pupil[10] = vec2[10](
@@ -897,17 +980,23 @@ export const lensFragment = /* glsl */ `
 
   void main() {
     vec2 uv = 0.5+0.5*vScreen;
-    ivec2 p = ivec2(gl_FragCoord.xy);
+    ivec2 size = textureSize(uPicture,0);
+    ivec2 p = clamp(ivec2(uv*vec2(size)),ivec2(0),size-1);
+    uv = (vec2(p)+0.5)*uPixel;
     vec4 source = texelFetch(uPicture,p,0);
     float depth = filmDepth(p,source.a);
     if (uLayered) {
-      float grey = displayFilm(layeredFilm(uv,depth,source)) + (grain()-0.5)*(0.80/255.0);
+      float grey = displayFilm(layeredFilm(p,uv,depth,source)) + (grain()-0.5)*(0.80/255.0);
       outColor = vec4(vec3(grey),1.0);
       return;
     }
     // The water shot uses its original shallow aperture.
     float defocus = depth < 0.999 ? min(1.45,abs(uClip.x-eyeDistance(depth)-uFocus)) : 0.16;
     float blur = (0.34+6.6*defocus)*uAperture + 1.6*uAperture*uAperture*uAperture;
+    if (uHD && blur < 0.45) {
+      outColor = vec4(vec3(displayFilm(source.rgb)),1.0);
+      return;
+    }
     vec2 filmPixel = vec2(uPixel.x/uPixel.y,1.0)/900.0;
     vec2 radius = filmPixel*blur;
     float lod = log2(max(1.0,0.49*radius.y/uPixel.y));

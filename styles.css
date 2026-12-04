@@ -40,6 +40,10 @@ button {
   display: block;
 }
 
+.stage[data-hd] canvas {
+  image-rendering: pixelated;
+}
+
 .stage[data-pulling] {
   cursor: grabbing;
 }
@@ -47,7 +51,8 @@ button {
 .dock {
   --control-size: 2.6rem;
   --dock-inset: 0.4rem;
-  --control-accent: #69efd1;
+  --control-accent: #fff;
+  -webkit-tap-highlight-color: rgb(255 255 255 / 12%);
   position: fixed;
   inset: auto auto max(1.25rem, env(safe-area-inset-bottom)) 50%;
   z-index: 1;
@@ -106,6 +111,16 @@ button {
 
 .control {
   background: #ffffff0b;
+}
+
+.quality {
+  min-width: var(--control-size);
+  font-weight: 600;
+}
+
+.quality[aria-pressed="true"] {
+  background: #e3e3df;
+  color: #171717;
 }
 
 .track-dial {
@@ -207,17 +222,16 @@ button {
   cursor: pointer;
 }
 
-.mode:hover input:enabled + span,
-.control:enabled:hover {
+.mode:is(:hover, :active) input:enabled + span,
+.mode input:enabled:focus-visible + span,
+.control:enabled:is(:hover, :focus-visible, :active),
+.track-play:enabled:is(:hover, :focus-visible, :active) {
   background: var(--control-accent);
-  color: #10261f;
+  color: #171717;
 }
 
 .track-play:enabled:is(:hover, :focus-visible, :active) {
-  background: #fff;
-  color: #171717;
-  box-shadow: 0 0 0 2px #fff;
-  outline-color: #fff;
+  box-shadow: 0 0 0 2px var(--control-accent);
 }
 
 @media (pointer: coarse) {
@@ -226,7 +240,7 @@ button {
   .track-thumb::before { width: 0.55rem; height: 0.55rem; }
 }
 
-.track-play:disabled, .mode:has(input:disabled) span {
+.track-play:disabled, .control:disabled, .mode:has(input:disabled) span {
   opacity: 0.55;
   cursor: default;
 }
@@ -258,7 +272,7 @@ button {
 }
 
 button:focus-visible, .mode input:focus-visible + span, .stage:focus-visible {
-  outline: 2px solid #c5d8ea;
+  outline: 2px solid #fff;
   outline-offset: 2px;
 }
 
@@ -292,11 +306,11 @@ button:focus-visible, .mode input:focus-visible + span, .stage:focus-visible {
   }
 }
 
-@media (max-width: 23.5rem) {
+@media (max-width: 28rem) {
   .dock {
     display: grid;
-    width: min(18rem, calc(100% - 1.2rem));
-    grid-template-columns: var(--control-size) 1fr;
+    width: min(21rem, calc(100% - 1.2rem));
+    grid-template-columns: var(--control-size) 1fr auto;
     border-radius: calc(var(--control-size) / 2 + var(--dock-inset));
   }
 
@@ -307,4 +321,5 @@ button:focus-visible, .mode input:focus-visible + span, .stage:focus-visible {
   }
 
   .mode span { width: 100%; }
+  .quality { grid-column: 3; }
 }

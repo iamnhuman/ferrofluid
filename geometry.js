@@ -101,7 +101,7 @@ function spreadSites(directions, count, first) {
   return chosen;
 }
 
-export function sphereMesh() {
+export function sphereMesh(detailed = false) {
   const directions = [];
   const cells = [];
   const seeds = [];
@@ -122,15 +122,33 @@ export function sphereMesh() {
   for (const i of spreadSites(sites.map(site => site.n), 34, 3)) {
     sites[i].reach = 1.20 + 0.58*sites[i].seed;
   }
-  const indices = tessellateCells(sites, 23, 7, 1.04, ({ n, seed, radius, height, reach }, x, y) => {
+  function vertex({ n, seed, radius, height, reach }, x, y, sleeve) {
     directions.push(n.x, n.y, n.z);
-    cells.push(x, y, height);
+    cells.push(x, y, height, sleeve);
     seeds.push(seed, radius, reach);
-  });
+  }
+  const indices = tessellateCells(sites, detailed ? 32 : 23, detailed ? 10 : 7, 1.04,
+    (site, x, y) => vertex(site, x, y, -1));
+  // A long needle can meet an opposing point from outside the frame. Give
+  // both sides of that contact the very same site, depth and deformation.
+  const sides = detailed ? 16 : 12;
+  for (const site of sites) {
+    if (site.height < 1.45 && site.reach < 1.20) continue;
+    for (const t of [0, 0.12, 0.42, 1]) {
+      const start = directions.length / 3;
+      for (let i = 0; i < sides; i++) {
+        const angle = 2*Math.PI*i/sides;
+        vertex(site, Math.cos(angle), Math.sin(angle), t);
+        if (t === 0) continue;
+        const a = start+i, b = start+(i+1)%sides;
+        indices.push(a-sides, b-sides, a, b-sides, b, a);
+      }
+    }
+  }
 
   const geometry = new BufferGeometry();
   geometry.setAttribute("position", new BufferAttribute(new Float32Array(directions), 3));
-  geometry.setAttribute("aCell", new BufferAttribute(new Float32Array(cells), 3));
+  geometry.setAttribute("aCell", new BufferAttribute(new Float32Array(cells), 4));
   geometry.setAttribute("aSite", new BufferAttribute(new Float32Array(seeds), 3));
   geometry.setIndex(indices);
   return geometry;
@@ -213,5 +231,6 @@ export function createCellSurface() {
   }
   update(0);
   // In the macro shot a single folded rim spans hundreds of screen pixels.
-  return { geometry: new SphereGeometry(1, 320, 208), sites, update };
+  const createGeometry = detailed => new SphereGeometry(1, detailed ? 448 : 320, detailed ? 296 : 208);
+  return { createGeometry, sites, update };
 }

@@ -104,6 +104,15 @@ function attachControls(field) {
     input.addEventListener("change", () => setMode(input));
   }
 
+  const quality = document.querySelector("#quality-hd");
+  quality.disabled = false;
+  quality.addEventListener("click", () => {
+    const enabled = quality.getAttribute("aria-pressed") !== "true";
+    field.setHD(enabled);
+    stage.toggleAttribute("data-hd", enabled);
+    quality.setAttribute("aria-pressed", String(enabled));
+  });
+
   window.addEventListener("keydown", (event) => {
     if (event.altKey || event.metaKey || event.ctrlKey || !/^[1-3]$/.test(event.key)) return;
     setMode(modeInputs[Number(event.key) - 1]);

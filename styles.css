@@ -47,6 +47,7 @@ button {
 .dock {
   --control-size: 2.6rem;
   --dock-inset: 0.4rem;
+  --control-accent: #69efd1;
   position: fixed;
   inset: auto auto max(1.25rem, env(safe-area-inset-bottom)) 50%;
   z-index: 1;
@@ -97,10 +98,6 @@ button {
   color: #d0d0cf;
 }
 
-.mode:hover span, .control:hover {
-  background: #ffffff1c;
-}
-
 .mode input:checked + span {
   background: #e3e3df;
   color: #171717;
@@ -123,7 +120,6 @@ button {
 .track-ring {
   --turn: 0turn;
   --rim: 0.20rem;
-  --seek-accent: #69efd1;
   position: absolute;
   inset: 0;
   border-radius: 50%;
@@ -174,18 +170,25 @@ button {
 
 .track-ring[data-preview] .track-preview { display: block; }
 .track-preview::before {
-  width: 0.36rem;
-  height: 0.36rem;
-  background: var(--seek-accent);
-  box-shadow: 0 0 0 1px var(--seek-accent);
+  width: 0.46rem;
+  height: 0.46rem;
+  background: var(--control-accent);
+  box-shadow: 0 0 0 1px #12382f;
 }
-.track-ring[data-preview]::before {
-  background: conic-gradient(from calc(var(--preview-turn) - 0.045turn), var(--seek-accent) 0.09turn, transparent 0.09turn),
-              conic-gradient(#fafaf6 var(--turn), #ffffff48 0);
+.track-ring[data-preview]::before, .track-ring[data-dragging]::before {
+  background: conic-gradient(from calc(var(--preview-turn, var(--turn)) - 0.06turn), #d8fff6 0.12turn, transparent 0.12turn),
+              conic-gradient(var(--control-accent) var(--turn), #358771 0);
+  box-shadow: 0 0 0 1px var(--control-accent);
+}
+.track-ring[data-preview]::after, .track-ring[data-dragging]::after {
+  inset: calc(var(--rim) + 3px);
 }
 .track-ring[data-dragging] { cursor: grabbing; }
+.track-ring[data-dragging]::before {
+  background: conic-gradient(var(--control-accent) var(--turn), #358771 0);
+}
 .track-ring[data-dragging] .track-thumb::before {
-  background: var(--seek-accent);
+  background: var(--control-accent);
   transform: translate(-50%, -50%) scale(1.25);
 }
 #track-position:focus-visible + .track-ring { outline: 2px solid #c5d8ea; }
@@ -205,8 +208,15 @@ button {
   cursor: pointer;
 }
 
-.track-play:hover {
-  background: #353536;
+.mode:hover input:enabled + span,
+.control:enabled:hover,
+.track-play:enabled:hover {
+  background: var(--control-accent);
+  color: #10261f;
+}
+
+.track-play:enabled:hover {
+  box-shadow: 0 0 0 2px var(--control-accent);
 }
 
 @media (pointer: coarse) {

@@ -1,4 +1,4 @@
-import { BufferAttribute, BufferGeometry, IcosahedronGeometry, Vector2, Vector3 } from "./vendor/three.module.min.js";
+import { BufferAttribute, BufferGeometry, IcosahedronGeometry, SphereGeometry, Vector2, Vector3 } from "./vendor/three.module.min.js";
 
 function sphericalCells(detail, jitterAmount) {
   const scaffold = new IcosahedronGeometry(1, detail);
@@ -84,6 +84,23 @@ function tessellateCells(sites, radialSegments, arcSegments, exponent, vertex) {
   return indices;
 }
 
+// Farthest-point sampling leaves comparable gaps between the selected sites
+// in every direction, including the hemisphere facing away from the camera.
+function spreadSites(directions, count, first) {
+  const chosen = [];
+  const nearest = new Float32Array(directions.length).fill(-2);
+  let next = first;
+  for (let i = 0; i < count; i++) {
+    chosen.push(next);
+    const centre = directions[next];
+    for (let j = 0; j < directions.length; j++) {
+      nearest[j] = Math.max(nearest[j], directions[j].dot(centre));
+    }
+    for (let j = 0; j < nearest.length; j++) if (nearest[j] < nearest[next]) next = j;
+  }
+  return chosen;
+}
+
 export function sphereMesh() {
   const directions = [];
   const cells = [];
@@ -101,21 +118,25 @@ export function sphereMesh() {
     const nearest = sites.reduce((a,b) => b.n.dot(direction) > a.n.dot(direction) ? b : a);
     nearest.height = height;
   }
-  const indices = tessellateCells(sites, 23, 7, 1.04, ({ n, seed, radius, height }, x, y) => {
+  for (const site of sites) site.reach = 0.21 + 0.66*site.seed;
+  for (const i of spreadSites(sites.map(site => site.n), 34, 3)) {
+    sites[i].reach = 1.20 + 0.58*sites[i].seed;
+  }
+  const indices = tessellateCells(sites, 23, 7, 1.04, ({ n, seed, radius, height, reach }, x, y) => {
     directions.push(n.x, n.y, n.z);
     cells.push(x, y, height);
-    seeds.push(seed, radius);
+    seeds.push(seed, radius, reach);
   });
 
   const geometry = new BufferGeometry();
   geometry.setAttribute("position", new BufferAttribute(new Float32Array(directions), 3));
   geometry.setAttribute("aCell", new BufferAttribute(new Float32Array(cells), 3));
-  geometry.setAttribute("aSite", new BufferAttribute(new Float32Array(seeds), 2));
+  geometry.setAttribute("aSite", new BufferAttribute(new Float32Array(seeds), 3));
   geometry.setIndex(indices);
   return geometry;
 }
 
-function shellCells(count) {
+function cellNuclei(count) {
   let state = 813729;
   function random() {
     state = (Math.imul(1664525, state) + 1013904223) >>> 0;
@@ -159,114 +180,37 @@ function shellCells(count) {
       paired.add(nearest);
     }
   }
-  return nuclei.map(n => {
-    const up = Math.abs(n.y) < 0.9 ? new Vector3(0,1,0) : new Vector3(1,0,0);
-    const tangent = up.cross(n).normalize();
-    const bitangent = n.clone().cross(tangent);
-    let polygon = [new Vector2(-2,-2), new Vector2(2,-2), new Vector2(2,2), new Vector2(-2,2)];
-    // On the tangent plane, each spherical Voronoi bisector is a straight line.
-    for (const other of nuclei) {
-      if (other === n) continue;
-      const normal = new Vector2(other.dot(tangent), other.dot(bitangent));
-      const limit = 1 - n.dot(other);
-      const clipped = [];
-      for (let j = 0; j < polygon.length; j++) {
-        const a = polygon[j], b = polygon[(j+1) % polygon.length];
-        const da = a.dot(normal) - limit, db = b.dot(normal) - limit;
-        if (da <= 0) clipped.push(a);
-        if ((da < 0) !== (db < 0)) clipped.push(a.clone().lerp(b, da / (da-db)));
-      }
-      polygon = clipped;
-    }
-    const ordered = polygon.map(p => ({ p,
-      corner: n.clone().addScaledVector(tangent,p.x).addScaledVector(bitangent,p.y).normalize() }));
-    const area = 0.5*polygon.reduce((sum,p,j) => sum + p.cross(polygon[(j+1)%polygon.length]), 0);
-    const project = v => new Vector2(v.dot(tangent),v.dot(bitangent)).divideScalar(v.dot(n));
-    return { n, tangent, bitangent, project, ordered, radius: Math.sqrt(area/Math.PI), seed: random() };
-  });
+  return nuclei;
 }
 
-function cellLayer(count) {
-  const sites = shellCells(count);
-  const coarse = count < 30;
-  for (const site of sites) {
-    const offset = site.radius * (0.06 + 0.18*site.seed);
-    site.well = new Vector2(Math.cos(39*site.seed), Math.sin(39*site.seed)).multiplyScalar(offset);
-    const elongation = coarse ? 0 : 0.09 + 0.14*site.seed;
-    site.stretch = new Vector2(Math.cos(53*site.seed), Math.sin(53*site.seed)).multiplyScalar(elongation);
-    site.edges = site.ordered.map(({ p }, i) => {
-      const b = site.ordered[(i + 1) % site.ordered.length].p;
-      const outward = new Vector2(b.y - p.y, p.x - b.x);
-      return outward.divideScalar(outward.dot(p));
-    });
-  }
-  return { sites, power: coarse ? 6 : 4, blendStart: coarse ? 0.28 : 0.42, slopes: [], profiles: [] };
-}
+export const CELL_COUNT = 74;
 
-export function cellShellMesh(fineCount = 74, coarseCount = 17) {
-  const fine = cellLayer(fineCount), coarse = cellLayer(coarseCount);
-  const positions = [];
-  const point = new Vector3(), gradient = new Vector3();
-
-  function sample(layer, site, x, y, planeScale) {
-    const { power, blendStart, slopes, profiles } = layer;
-    const blendWidth = 0.95-blendStart;
-    const { n, tangent, bitangent, radius, seed, edges, well, stretch } = site;
-    // Each supporting plane has value one at its polygon edge. A smooth
-    // maximum rounds the corners and gives an analytic slope inside the cell.
-    let sum = 0;
-    let dx = 0;
-    let dy = 0;
-    for (const edge of edges) {
-      const distance = Math.max(0, edge.x * x + edge.y * y);
-      const weight = distance ** (power-1);
-      sum += weight * distance;
-      dx += weight * edge.x;
-      dy += weight * edge.y;
-    }
-    const radial = sum ** (1/power);
-    const derivative = radial > 0.00001 ? radial ** (1-power) : 0;
-    dx *= derivative;
-    dy *= derivative;
-    // An elliptical well rounds into the common wall shared with its neighbours.
-    const wellX = x - well.x, wellY = y - well.y;
-    const gx = (1+stretch.x)*wellX + stretch.y*wellY;
-    const gy = (1-stretch.x)*wellY + stretch.y*wellX;
-    const length = Math.sqrt(Math.max(0,wellX*gx + wellY*gy));
-    const circular = length/radius;
-    const t = Math.max(0, Math.min(1, (radial-blendStart)/blendWidth));
-    const mix = t*t*(3-2*t);
-    const polygonWeight = mix + (radial-circular)*6*t*(1-t)/blendWidth;
-    const circleWeight = length ? (1-mix)/(radius*length) : 0;
-    dx = polygonWeight*dx + circleWeight*gx;
-    dy = polygonWeight*dy + circleWeight*gy;
-    gradient.copy(tangent).multiplyScalar(dx).addScaledVector(bitangent, dy)
-      .addScaledVector(n, -(x * dx + y * dy)).multiplyScalar(planeScale);
-    slopes.push(gradient.x, gradient.y, gradient.z, radius);
-    profiles.push(circular + (radial-circular)*mix, seed);
-  }
-
-  // Both reliefs live on one watertight shell. Sample the coarse polygon at
-  // the exact same material point as the fine well, including its derivative.
-  const indices = tessellateCells(fine.sites, 23, 8, 1, (site,x,y) => {
-    point.copy(site.n).addScaledVector(site.tangent,x).addScaledVector(site.bitangent,y);
-    const scale = point.length();
-    point.divideScalar(scale);
-    positions.push(point.x,point.y,point.z);
-    sample(fine,site,x,y,scale);
-    let plate = coarse.sites[0], closest = point.dot(plate.n);
-    for (let i = 1; i < coarse.sites.length; i++) {
-      const candidate = coarse.sites[i], alignment = point.dot(candidate.n);
-      if (alignment > closest) { plate = candidate; closest = alignment; }
-    }
-    sample(coarse,plate,point.dot(plate.tangent)/closest,point.dot(plate.bitangent)/closest,1/closest);
+export function createCellSurface() {
+  const centres = cellNuclei(CELL_COUNT);
+  const anchors = spreadSites(centres, 17, 0);
+  const sites = new Float32Array(CELL_COUNT*4);
+  const families = centres.map((centre, i) => {
+    const parent = anchors.reduce((best, j) =>
+      centre.dot(centres[j]) > centre.dot(centres[best]) ? j : best);
+    const across = 0.5 + 0.5*(0.75*centre.x - 0.40*centre.y + 0.48*centre.z);
+    const seed = (i*0.61803399)%1;
+    return { parent, start: 0.30*across + 0.11*seed, duration: 0.43 + 0.15*(1-seed) };
   });
-  const geometry = new BufferGeometry();
-  geometry.setAttribute("position", new BufferAttribute(new Float32Array(positions), 3));
-  for (const [name, layer] of [["Cell",fine],["Plate",coarse]]) {
-    geometry.setAttribute("a"+name+"Slope", new BufferAttribute(new Float32Array(layer.slopes),4));
-    geometry.setAttribute("a"+name+"Profile", new BufferAttribute(new Float32Array(layer.profiles),2));
+  const moving = new Vector3();
+  let previous = -1;
+  function update(amount) {
+    if (amount === previous) return;
+    previous = amount;
+    for (let i = 0; i < centres.length; i++) {
+      const { parent, start, duration } = families[i];
+      const t = i === parent ? 0 : Math.max(0, Math.min(1, (amount-start)/duration));
+      const join = t*t*(3-2*t);
+      moving.copy(centres[i]).lerp(centres[parent], join).normalize().toArray(sites, 4*i);
+      // Log mass of the shrinking well. The parent stays at the same material
+      // point throughout, and its neighbours physically slide into it.
+      sites[4*i+3] = Math.log(Math.max(1e-12,1-join));
+    }
   }
-  geometry.setIndex(indices);
-  return geometry;
+  update(0);
+  return { geometry: new SphereGeometry(1, 256, 160), sites, update };
 }

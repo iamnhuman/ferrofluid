@@ -1,7 +1,9 @@
 import { readEmbeddedFile } from "./embedded-file.js";
 import { attachTrackSeek } from "./track-seek.js";
 
-function bandLevel(spectrum, binWidth, low, high) {
+const peakBandEdges = [30, 75, 155, 330, 700, 1600, 4300, 14000];
+
+function bandLevel(spectrum, binWidth, low, high, peakWeight = 0.52) {
   const first = Math.ceil(low / binWidth);
   const end = Math.min(Math.ceil(high / binWidth), spectrum.length);
   let peak = 0;
@@ -12,7 +14,7 @@ function bandLevel(spectrum, binWidth, low, high) {
     squares += spectrum[i] * spectrum[i];
   }
 
-  return (0.52 * peak + 0.48 * Math.sqrt(squares / Math.max(1, end - first))) / 255;
+  return (peakWeight*peak + (1-peakWeight)*Math.sqrt(squares/Math.max(1,end-first))) / 255;
 }
 
 export function createTrackPlayer() {
@@ -116,9 +118,10 @@ export function createTrackPlayer() {
     onPlaybackChange(callback) {
       wakeScene = callback;
     },
-    readSpectrum(levels) {
+    readSpectrum(levels, peakBands) {
       if (!spectrum || context.state !== "running" || audio.paused || audio.ended || audio.seeking) {
         levels.set(0, 0, 0, 0);
+        if (peakBands) peakBands.fill(0);
         return false;
       }
 
@@ -133,6 +136,12 @@ export function createTrackPlayer() {
         bandLevel(spectrum, binWidth, 1500, 8500),
         Math.sqrt(sum / waveform.length),
       );
+      if (peakBands) {
+        for (let band = 0; band < peakBands.length; band++) {
+          // In a wide upper register one clear note can occupy only a few bins.
+          peakBands[band] = bandLevel(spectrum,binWidth,peakBandEdges[band],peakBandEdges[band+1],0.69+0.014*band);
+        }
+      }
       return true;
     },
   };

@@ -123,6 +123,7 @@ button {
 .track-ring {
   --turn: 0turn;
   --rim: 0.20rem;
+  --seek-accent: #69efd1;
   position: absolute;
   inset: 0;
   border-radius: 50%;
@@ -144,7 +145,7 @@ button {
   background: #242425;
 }
 
-.track-thumb {
+.track-thumb, .track-preview {
   position: absolute;
   z-index: 1;
   inset: calc(var(--rim) + 1px);
@@ -152,7 +153,7 @@ button {
   pointer-events: none;
 }
 
-.track-thumb::before {
+.track-thumb::before, .track-preview::before {
   position: absolute;
   top: 0;
   left: 50%;
@@ -165,8 +166,28 @@ button {
   content: "";
 }
 
+.track-preview {
+  display: none;
+  z-index: 2;
+  transform: rotate(var(--preview-turn));
+}
+
+.track-ring[data-preview] .track-preview { display: block; }
+.track-preview::before {
+  width: 0.36rem;
+  height: 0.36rem;
+  background: var(--seek-accent);
+  box-shadow: 0 0 0 1px var(--seek-accent);
+}
+.track-ring[data-preview]::before {
+  background: conic-gradient(from calc(var(--preview-turn) - 0.045turn), var(--seek-accent) 0.09turn, transparent 0.09turn),
+              conic-gradient(#fafaf6 var(--turn), #ffffff48 0);
+}
 .track-ring[data-dragging] { cursor: grabbing; }
-.track-ring[data-dragging] .track-thumb::before { transform: translate(-50%, -50%) scale(1.25); }
+.track-ring[data-dragging] .track-thumb::before {
+  background: var(--seek-accent);
+  transform: translate(-50%, -50%) scale(1.25);
+}
 #track-position:focus-visible + .track-ring { outline: 2px solid #c5d8ea; }
 #track-position:disabled + .track-ring { opacity: 0.5; cursor: default; }
 

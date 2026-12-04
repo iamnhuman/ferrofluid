@@ -18,20 +18,17 @@ import { cellShellMesh, sphereMesh } from "./geometry.js";
 import { createSurfaceField } from "./surface-field.js";
 import { cellsVertex, defocusFragment, edgeVertex, lensFragment, liquidFragment, peakVertex, sphereVertex, studioFragment, studioVertex, waterFragment } from "./shaders.js";
 
-// Cross-pool position, depth, resting height, foot radius, then the three band weights.
+// Low and high registers are interleaved across the pool. Each meniscus has
+// its own mechanical response and sensitivity to the attack of a note.
 const poleLayout = [
-  [-3.00,  0.48, 1.40, 0.44, 0.13, 0.45, 1.12],
-  [-2.07, -0.58, 1.72, 0.57, 0.31, 1.34, 0.12],
-  [-1.06,  0.77, 1.19, 0.46, 0.94, 0.16, 0.49],
-  [-0.03, -0.06, 2.00, 0.80, 1.78, 0.19, 0.05],
-  [ 0.88, -0.76, 1.62, 0.44, 0.18, 0.22, 1.34],
-  [ 1.93,  0.52, 1.39, 0.57, 0.86, 0.83, 0.12],
-  [ 2.95, -0.23, 1.49, 0.43, 0.12, 1.05, 0.50],
+  { x: -3.00, depth:  0.48, height: 1.40, radius: 0.44, band: 6, speed: 30, attack: 1.02 },
+  { x: -2.07, depth: -0.58, height: 1.72, radius: 0.57, band: 3, speed: 14, attack: 0.48 },
+  { x: -1.06, depth:  0.77, height: 1.19, radius: 0.46, band: 1, speed: 12, attack: 0.35 },
+  { x: -0.03, depth: -0.06, height: 2.00, radius: 0.80, band: 0, speed: 21, attack: 0.86 },
+  { x:  0.88, depth: -0.76, height: 1.62, radius: 0.44, band: 5, speed: 26, attack: 0.94 },
+  { x:  1.93, depth:  0.52, height: 1.39, radius: 0.57, band: 2, speed: 10, attack: 0.27 },
+  { x:  2.95, depth: -0.23, height: 1.49, radius: 0.43, band: 4, speed: 18, attack: 0.62 },
 ];
-
-const bassEmitters = [3, 2, 5, 3];
-const midEmitters = [1, 6, 5, 1];
-const trebleEmitters = [4, 0, 4, 6];
 
 export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
   const renderer = new WebGLRenderer({ canvas, powerPreference: "high-performance" });
@@ -86,6 +83,9 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
   const field = createSurfaceField(renderer, camera, studioVertex, magnet, returnPole, forces);
   const axis = new Vector3();
   const crownField = new Vector3(0,1,0);
+  const sphereHand = new Vector2();
+  const surfaceTarget = new Vector3();
+  const pointerPole = new Vector4(0,1,1,0);
   const crest = new Vector2();
   const spectrum = new Vector4();
   const music = new Vector3();
@@ -110,6 +110,9 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     uMacro: magnification,
   };
   const peakWidth = { value: 12 };
+  const waterMotion = { value: 0 };
+  const peakBands = new Float32Array(poleLayout.length);
+  const poleMotion = poleLayout.map(() => ({ average: 0, peak: 0.35, lift: 0, velocity: 0 }));
   const poles = new Float32Array(4 * poleLayout.length);
   const cellWidth = { value: 1.85 };
 
@@ -135,7 +138,9 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     return mesh;
   }
 
-  const sphere = liquid(sphereMesh(), sphereVertex, { uFieldAxis: { value: crownField } });
+  const sphere = liquid(sphereMesh(), sphereVertex, {
+    uFieldAxis: { value: crownField }, uPointerPole: { value: pointerPole },
+  });
   const tipProfile = [[0,0], [0.017,0.043], [0.051,0.14], [0.104,0.32], [0.151,0.56], [0.196,1]];
   const tipGeometry = new LatheGeometry(tipProfile.map(([r,y]) => new Vector2(r,y)), 14);
   const leftTip = liquid(tipGeometry, edgeVertex, {});
@@ -144,13 +149,12 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     uPeakWidth: peakWidth,
     uCrest: { value: crest },
     uPoles: { value: poles },
+    uWaterMotion: waterMotion,
   }, waterFragment);
   peak.material.transparent = true;
   peak.rotation.x = -1.31;
-  const smallCells = cellShellMesh(74);
-  const largeCells = cellShellMesh(17);
   const macroShot = { value: 0 };
-  const cells = liquid(smallCells, cellsVertex, {
+  const cells = liquid(cellShellMesh(74,17), cellsVertex, {
     uCellWidth: cellWidth,
     uCloseup: { value: 1 },
     uMacro: macroShot,
@@ -186,6 +190,8 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
   let shotAge = 0;
   let firstCellPhrase = true;
   let macroSide = 1;
+  let macroTarget = 0;
+  let macroProgress = 0;
 
   function spring(component, target, frequency, damping, dt) {
     const stiffness = frequency * frequency;
@@ -199,12 +205,9 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     if (!frame && contextAvailable) frame = requestAnimationFrame(render);
   }
 
-  function waveAtMagnet(time, strength) {
+  function waveAtMagnet(time, strength, pole = 3) {
     const i = rippleIndex * 4;
     if (mode === "peak") {
-      const emitters = music.x >= Math.max(music.y, music.z) ? bassEmitters
-                     : music.y > music.z ? midEmitters : trebleEmitters;
-      const pole = pressed ? 3 : emitters[rippleIndex];
       ripples[i] = crest.x + poles[4 * pole];
       ripples[i + 1] = crest.y + poles[4 * pole + 1];
     } else if (usingPointer) {
@@ -220,21 +223,36 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     lastRipple = time;
   }
 
-  function updatePoles(drive, phase) {
+  function updatePoles(dt, phase, time) {
     const spacing = Math.min(1.28, halfWidth * 0.255);
-    const bass = Math.max(0, 0.62*music.x + 0.81*kick.value + 0.72*(resonance.x - 0.38*level.value));
-    const mids = Math.max(0, 1.13*music.y + 0.29*resonance.y);
-    const treble = Math.max(0, 0.85*music.z + 0.91*resonance.z);
+    const motion = waterMotion.value;
+    let strongestAttack = 0, emitter = 3;
     for (const [i, pole] of poleLayout.entries()) {
-      const [x, depth, height, radius, low, mid, high] = pole;
-      const sway = Math.sin(phase*0.71 + 2.26*i);
-      const load = bass*low + mids*mid + treble*high;
-      const pull = shared.uGrip.value * Math.max(0.09, 0.63 - 0.14*Math.abs(x));
+      const { x, depth, height, radius, band, speed, attack } = pole;
+      const state = poleMotion[i];
+      const energy = peakBands[band] ** 3.2;
+      state.peak = Math.max(0.16, energy, state.peak*Math.exp(-0.27*dt));
+      state.average += (energy-state.average)*(1-Math.exp(-(1.9+0.20*band)*dt));
+      const contrast = (energy-state.average)/(0.14+0.64*state.peak);
+      const sustain = energy/(0.22+0.78*state.peak);
+      const target = Math.max(0,Math.min(1.22,0.88*sustain + attack*contrast));
+      state.velocity = (state.velocity + dt*speed*speed*(target-state.lift))
+        / (1 + dt*speed*(1.18+dt*speed));
+      state.lift += dt*state.velocity;
+      const lift = Math.max(0,state.lift);
+      const recoil = Math.tanh(state.velocity*0.10);
+      const sway = Math.sin(phase*(0.34+0.06*band) + 2.26*i);
+      const pull = shared.uGrip.value * Math.max(0.09, 0.70 - 0.14*Math.abs(x));
+      const sign = i%2 ? -1 : 1;
       const at = 4*i;
-      poles[at] = spacing * (x + 0.085*drive*sway);
-      poles[at+1] = depth + 0.16*drive*Math.cos(phase*0.58 + 1.97*i);
-      poles[at+2] = height + (i === 3 ? 1.65 : 1.44)*(1-Math.exp(-load*(1.0+0.24*sway) - pull));
-      poles[at+3] = radius * Math.min(1.14, 0.40 + 0.69*spacing) / (1+0.12*load);
+      poles[at] = spacing*(x + sign*(0.19*lift + 0.12*recoil) + 0.10*motion*sway);
+      poles[at+1] = depth + 0.31*lift*sway + 0.22*recoil*sign;
+      poles[at+2] = height*(1-0.63*motion) + (2.18+0.17*attack)*lift + pull;
+      poles[at+3] = radius*Math.min(1.14,0.40+0.69*spacing)*(1+0.17*motion)/(1+0.30*lift+0.12*recoil);
+      if (contrast > strongestAttack) { strongestAttack = contrast; emitter = i; }
+    }
+    if (impulse || (strongestAttack > 0.24 && time-lastRipple > 0.16)) {
+      waveAtMagnet(time, impulse ? 0.26 : Math.min(0.75,0.20+0.53*strongestAttack), impulse ? 3 : emitter);
     }
   }
 
@@ -278,7 +296,7 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     lastFrame = now;
     const time = shared.uTime.value += dt;
 
-    const audioActive = readSpectrum(spectrum);
+    const audioActive = readSpectrum(spectrum, mode === "peak" ? peakBands : undefined);
     // The RMS envelope controls sustained motion. A separate, faster onset
     // envelope drives impacts so a loud held note and a drum hit feel different.
     const rms = Math.max(0, spectrum.w - 0.003);
@@ -355,11 +373,8 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     field.advance(fieldTail > 0 ? dt : 0);
 
     if (mode === "sphere") {
-      // In the portrait recording the magnet's centre sits left of the optical
-      // axis. Convert horizontal cursor travel to camera units at any aspect.
-      const gainX = Math.min(1.38,0.76*halfWidth/camera.top);
-      const fieldX = usingPointer ? 0.30 + gainX*magnet.x - 0.03*magnet.y : magnet.x;
-      const fieldY = usingPointer ? 1.13*magnet.y - 0.04*magnet.x - 0.03 : magnet.y;
+      const fieldX = usingPointer ? (halfWidth*magnet.x-sphere.position.x)/1.45 : magnet.x;
+      const fieldY = usingPointer ? (camera.top*magnet.y-sphere.position.y)/1.45 : magnet.y;
       const lean = Math.min(1,Math.hypot(fieldX,fieldY));
       // Near the centre the field retains its bearing. A frontal mouse or a
       // quiet beat can turn the crown towards us without collapsing its fan.
@@ -383,31 +398,42 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
       const follow = 1-Math.exp(-dt*9.0);
       sphere.position.x += (targetX-sphere.position.x)*follow;
       sphere.position.y += (targetY-sphere.position.y)*follow;
+      // Orthographic cursor ray hits the front of the drop, or its tangent
+      // plane outside the silhouette. The shader attracts each tip from its root.
+      sphereHand.lerp(pointer,1-Math.exp(-dt*25));
+      const px = halfWidth*sphereHand.x, py = camera.top*sphereHand.y;
+      const dx = px-sphere.position.x, dy = py-sphere.position.y;
+      const z = 0.35 + Math.sqrt(Math.max(0,1.24*1.24-dx*dx-dy*dy));
+      sphere.worldToLocal(surfaceTarget.set(px,py,z));
+      const weight = pointerPole.w + (Number(usingPointer)-pointerPole.w)*(1-Math.exp(-dt*(usingPointer ? 18 : 6)));
+      pointerPole.set(surfaceTarget.x,surfaceTarget.y,surfaceTarget.z,weight);
       updateEdgeTips(phase);
     } else if (mode === "peak") {
       crest.set(magnet.x * Math.min(halfWidth * (usingPointer ? 0.17 : 0.13), 1.4), magnet.y * 0.56);
-      updatePoles(drive, phase);
+      const excitation = Math.max(audioActive ? drive : 0, pressed ? shared.uGrip.value*0.78 : 0);
+      waterMotion.value += (excitation-waterMotion.value)*(1-Math.exp(-dt*(excitation > waterMotion.value ? 12 : 4.3)));
+      if (excitation === 0 && waterMotion.value < 0.001) waterMotion.value = 0;
+      updatePoles(dt, phase, time);
       peak.position.y = -1.48 - 0.11 * resonance.x;
     } else {
       shotAge += dt;
-      // The reference cuts from a handful of broad faces to a much denser
-      // shell. Hysteresis keeps a sustained phrase in the same composition.
-      let nextShot = macroShot.value;
+      let nextShot = macroTarget;
       if (audioActive && firstCellPhrase) {
         nextShot = 1;
         firstCellPhrase = false;
       } else if (audioActive && shotAge > 2.25) {
-        if (drive > 0.20 && shotAge > 6.4 && (hit > 0.18 || shotAge > 9.2)) nextShot = 1-macroShot.value;
+        if (drive > 0.20 && shotAge > 6.4 && (hit > 0.18 || shotAge > 9.2)) nextShot = 1-macroTarget;
         else if (magnification.value > 0.66) nextShot = 1;
         else if (magnification.value < 0.39) nextShot = 0;
       }
-      if (nextShot !== macroShot.value) {
-        macroShot.value = nextShot;
-        cells.geometry = nextShot ? largeCells : smallCells;
+      if (nextShot !== macroTarget) {
+        macroTarget = nextShot;
         if (nextShot) macroSide = Math.cos(0.31*phase) < 0 ? -1 : 1;
         shotAge = 0;
       }
-      const close = macroShot.value;
+      const step = dt/1.85;
+      macroProgress += Math.max(-step,Math.min(step,macroTarget-macroProgress));
+      const close = macroShot.value = macroProgress*macroProgress*(3-2*macroProgress);
       const follow = cellDrag.z, free = 1-follow;
       const panX = 0.67-0.15*drive-0.16*close, panY = 0.67+0.08*drive-0.22*close;
       cells.scale.setScalar(1.10 + 0.11*level.value + 0.08*magnification.value + 0.66*close);
@@ -422,7 +448,7 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
         + (0.27-0.17*follow)*resonance.x + close*camera.top*0.25*Math.cos(0.24*phase), 0);
     }
 
-    if (mode !== "sphere" && (hit || impulse)) {
+    if (mode === "cells" && (hit || impulse)) {
       waveAtMagnet(time, impulse ? 0.19 : 0.09 + 0.63 * hit);
     }
     impulse = false;
@@ -444,8 +470,9 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     renderer.render(shot, camera);
     const settling = magnet.distanceToSquared(target) > 0.000002
       || Math.abs(grip - shared.uGrip.value) > 0.002 || music.lengthSq() > 0.000002;
-    const cellSettling = mode === "cells" && (followVelocity.lengthSq() > 0.00001 || Math.abs(cellDrag.z-Number(usingPointer)) > 0.002);
-    if (audioActive || settling || cellSettling || fieldTail > 0 ||
+    const cellSettling = mode === "cells" && (macroProgress !== macroTarget || followVelocity.lengthSq() > 0.00001 || Math.abs(cellDrag.z-Number(usingPointer)) > 0.002);
+    const waterSettling = mode === "peak" && !pressed && waterMotion.value > 0;
+    if (audioActive || settling || cellSettling || waterSettling || fieldTail > 0 ||
         level.value + kick.value > 0.001 || time - lastRipple < 3.2) requestFrame();
   }
 
@@ -495,9 +522,15 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     }
     if (sphere.visible) {
       azimuth = 1.27; facing = 0.42; focus.value = 1.0;
+      pointerPole.w = 0;
+      sphereHand.copy(pointer);
       sphere.position.set(0,-0.32,0);
     }
-    if (cells.visible) { cells.geometry = smallCells; macroShot.value = 0; shotAge = 0; firstCellPhrase = true; }
+    if (peak.visible) {
+      waterMotion.value = 0;
+      for (const state of poleMotion) Object.assign(state,{ average: 0, peak: 0.35, lift: 0, velocity: 0 });
+    }
+    if (cells.visible) { macroProgress = macroTarget = macroShot.value = 0; shotAge = 0; firstCellPhrase = true; }
     hand.copy(magnet);
     cellFollow.copy(magnet);
     requestFrame();
@@ -527,8 +560,9 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     requestFrame,
     setMode,
     move(x, y) {
-      usingPointer = true;
       pointer.set(x, y);
+      if (!usingPointer) sphereHand.copy(pointer);
+      usingPointer = true;
       fieldTail = 2.4;
       requestFrame();
     },

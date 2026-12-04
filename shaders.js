@@ -21,6 +21,7 @@ const surfaceHeader = /* glsl */ `
   out float vCoverage;
   out vec4 vCell;
   out float vCollar;
+  out float vCellMorph;
   out vec3 vSurface;
 
   void surface(vec3 point, vec3 normal, float coverage) {
@@ -30,6 +31,7 @@ const surfaceHeader = /* glsl */ `
     vSurface = mat3(modelViewMatrix)*point;
     vCell = vec4(0.0);
     vCollar = 0.0;
+    vCellMorph = 0.0;
   }
 ` + sampleField;
 
@@ -51,6 +53,7 @@ const rippleField = /* glsl */ `
 
 export const sphereVertex = surfaceHeader + /* glsl */ `
   uniform vec3 uFieldAxis;
+  uniform vec4 uPointerPole;  // Object-space cursor target and strength.
   in vec3 aCell;
   in vec2 aSite;
 
@@ -123,7 +126,7 @@ export const sphereVertex = surfaceHeader + /* glsl */ `
     float alignment = dot(site, uFieldAxis);
     float seed = aSite.x;
     vec3 fan = site - alignment*uFieldAxis;
-    vec3 axis = normalize((0.80+0.20*alignment+0.09*uGrip)*uFieldAxis
+    vec3 crownAxis = normalize((0.80+0.20*alignment+0.09*uGrip)*uFieldAxis
                 + (1.28+0.22*seed)*fan + trail*(0.12*local.x+0.12*uResonance.y+0.15*(seed-0.5)));
     float activation = smoothstep(0.59-0.055*uLevel-0.055*uMusic.x-0.055*uKick-0.035*uGrip,
                                   0.81, alignment+0.16*local.x);
@@ -131,7 +134,38 @@ export const sphereVertex = surfaceHeader + /* glsl */ `
     float response = 0.56 + 0.44*smoothstep(0.46,0.90,seed);
     float tension = 0.94 + response*(0.39*uGrip + 0.39*uLevel + 0.57*uMusic.x + 0.79*uKick + 0.16*uMusic.y);
     float flutter = 1.0 + (0.08 + 0.24*uResonance.z)*sin(uTravel*1.75 + seed*29.0 + alignment*4.7);
-    float force = height*activation*tension*flutter * clamp(0.92 + 0.22*uResonance.x + 0.88*local.y, 0.70, 1.34);
+    float crown = height*activation*tension*flutter * clamp(0.92 + 0.22*uResonance.x + 0.88*local.y, 0.70, 1.34);
+
+    // Each register excites both ends of a magnetic axis. Their pressure
+    // waves travel with different speeds and keep acting underneath the hand.
+    vec3 latitudes = vec3(dot(site,vec3(0.89,0.34,-0.30)), dot(site,vec3(-0.21,0.93,0.30)),
+                          dot(site,vec3(0.34,-0.24,0.91)));
+    vec3 lobes = smoothstep(vec3(0.20),vec3(0.91),abs(latitudes));
+    vec3 pulses = 0.71 + 0.29*sin(5.4*latitudes + uTravel*vec3(0.82,-1.36,1.91) + seed*2.3);
+    vec3 bands = vec3(1.10*uMusic.x+0.76*uKick, 1.47*uMusic.y,
+                      1.72*uMusic.z+0.50*max(0.0,uResonance.z));
+    float pressure = 0.29*uLevel + dot(bands,pulses*(0.09+0.91*lobes));
+    vec3 radialAxis = normalize(site + 0.15*uMusic.y*basis[0]*pulses.y + 0.20*uMusic.z*basis[1]*pulses.z);
+
+    // Bend toward the actual cursor ray from each needle's own foot. The
+    // outward component keeps nearby needles from folding through the skin.
+    float squeeze = 0.055*uResonance.x-0.084*uKick;
+    vec3 shape = vec3(1.035-0.50*squeeze,0.97+squeeze,1.0-0.35*squeeze);
+    vec3 root = site*shape*(1.105*(0.99+0.043*uLevel+0.021*uMusic.x));
+    root.x += 0.15*site.y*site.y*uResonance.y;
+    vec3 toHand = uPointerPole.xyz-root;
+    float distanceToHand = length(toHand);
+    float nearHand = uPointerPole.w*smoothstep(0.02,0.77,dot(site,normalize(uPointerPole.xyz)));
+    vec3 handAxis = normalize(toHand + site*max(0.12-dot(toHand,site),0.0));
+    float reach = min(distanceToHand*min(0.99,0.69+0.26*seed+0.12*uGrip+0.07*uLevel*pulses.y),
+                      0.94+1.36*min(height,1.6)+0.65*uGrip);
+    float onset = 0.15+0.26*(1.0-seed);
+    float responseAtSite = smoothstep(onset,onset+0.49,pressure)*(0.39+0.61*smoothstep(0.18,0.82,seed));
+    float radial = (0.27+0.92*min(height,1.15))*pressure*responseAtSite;
+    vec3 free = crownAxis*crown*(1.0-0.89*uPointerPole.w)*(1.0-0.40*uLevel) + radialAxis*radial;
+    vec3 displacement = mix(free,handAxis*reach,nearHand);
+    float force = length(displacement);
+    vec3 axis = displacement/max(force,0.00001);
 
     vec2 q = aCell.xy;
     float angle = 6.2831853*seed + 0.25*uResonance.y;
@@ -142,8 +176,6 @@ export const sphereVertex = surfaceHeader + /* glsl */ `
     vec3 dqX = (basis[0]-d*dot(d,basis[0]))*inverseLength;
     vec3 dqY = (basis[1]-d*dot(d,basis[1]))*inverseLength;
     vec4 drop = dropRadius(d);
-    float squeeze = 0.055*uResonance.x-0.084*uKick;
-    vec3 shape = vec3(1.035-0.50*squeeze,0.97+squeeze,1.0-0.35*squeeze);
     vec2 localQ = q/aSite.y, e = vec2(0.0035,0.0);
     float shaft = needleProfile(localQ,turn);
     vec2 slope = vec2(needleProfile(localQ+e,turn)-needleProfile(localQ-e,turn),
@@ -178,6 +210,7 @@ export const edgeVertex = surfaceHeader + /* glsl */ `
 // and by the reflected rays. Poles are in pool space, relative to the magnet.
 const peakProfile = /* glsl */ `
   uniform vec4 uPoles[7];
+  uniform float uWaterMotion;
 
   vec2 meniscus(float r) {
     float tip = 1.0 / (1.0 + r*(5.8 + 4.1*r));
@@ -199,8 +232,9 @@ export const peakVertex = surfaceHeader + rippleField + peakProfile + /* glsl */
                        + 0.78*sin(0.98*world.x + 0.35*world.y));
     float crossWave = sin(1.08*world.x - 1.19*world.y + uTravel*0.41);
     float envelope = 1.0/(1.0 + dot(p,p)*0.055);
-    return 0.05 + envelope*(0.21 + (0.065+0.067*uLevel)*longWave + 0.031*crossWave)
-           + 0.43*state.x + 0.81*state.y + 0.37*travellingWaves(world, 2.8);
+    float waves = envelope*((0.065+0.085*uLevel)*longWave + 0.048*crossWave)
+                + 0.43*state.x + 0.81*state.y + 0.45*travellingWaves(world,2.8);
+    return 0.05 + 0.21*envelope + uWaterMotion*waves;
   }
 
   void main() {
@@ -230,7 +264,7 @@ export const peakVertex = surfaceHeader + rippleField + peakProfile + /* glsl */
       float phase = k*r - uTravel*(0.79 + 0.062*float(i)) + 2.27*float(i);
       float falloff = exp(-1.02*r);
       float collar = 1.0 - exp(-4.0*r*r);
-      float amplitude = (0.008 + 0.010*uMusic.y + 0.008*uKick)*pole.z;
+      float amplitude = uWaterMotion*(0.008 + 0.014*uMusic.y + 0.012*uKick)*pole.z;
       float wave = amplitude*falloff*sin(phase);
       h += wave*collar;
       derivative += amplitude*falloff*k*cos(phase)*collar
@@ -249,9 +283,28 @@ export const cellsVertex = surfaceHeader + rippleField + /* glsl */ `
   uniform vec3 uCellDrag;  // Screen-space drag direction and pointer influence.
   in vec4 aCellSlope;    // Object-space gradient of the cell radius, then angular size.
   in vec2 aCellProfile;  // Centre-to-edge coordinate and a stable per-face seed.
+  in vec4 aPlateSlope;
+  in vec2 aPlateProfile;
 
   vec3 rotateAbout(vec3 p, vec3 axis, float c, float s) {
     return c*p + s*cross(axis, p) + (1.0-c)*axis*dot(axis, p);
+  }
+
+  vec4 cellRelief(vec4 metric, vec2 cell, float coarse, float pressure, float cluster, float swell, out float r) {
+    float seed = cell.y;
+    float breath = dot(uMusic,vec3(0.16*seed,0.13*(1.0-seed),0.08))
+                 * sin(uTravel*(0.64+0.25*seed)+6.283*seed) + 0.10*swell;
+    float original = min(1.0,cell.x);
+    r = original + breath*original*(1.0-original);
+    float t = clamp((r-0.10)/0.90,0.0,1.0);
+    float cap = 1.0-t*t*(3.0-2.0*t);
+    float wellWidth = 6.8+3.5*seed;
+    float hollow = mix(0.20+0.23*seed+0.10*pressure,0.075+0.055*seed,coarse)*exp(-wellWidth*r*r);
+    float slope = (-6.0*t*(1.0-t)/0.90*(1.0-hollow)+cap*2.0*wellWidth*r*hollow)
+                * (1.0+breath*(1.0-2.0*original));
+    float thickness = metric.w*(0.28+0.20*seed+pressure+0.15*uLevel
+                     +0.16*uResonance.z*(0.5+0.5*sin(40.0*seed)))*(0.42+0.58*cluster)*(1.0-0.43*coarse);
+    return thickness*vec4(cap*(1.0-hollow),slope*metric.xyz);
   }
 
   void main() {
@@ -280,7 +333,6 @@ export const cellsVertex = surfaceHeader + rippleField + /* glsl */ `
     vec3 gradient = 0.044*cos(roll)*longAxis + 0.029*cos(crossRoll)*crossAxis
                   + transpose(rotation) * vec3(0.078*waterSlope, 0.0);
 
-    float seed = aCellProfile.y;
     float pole = smoothstep(-0.18, 0.94, dot(view, normalize(vec3(uMagnet, 0.72))));
     vec2 delta = view.xy - underMouse;
     float contact = exp(-dot(delta,delta)*falloff)*smoothstep(-0.03,0.45,view.z);
@@ -289,22 +341,17 @@ export const cellsVertex = surfaceHeader + rippleField + /* glsl */ `
                      + 0.35 * pole + 0.16 * sin(crossRoll + 0.42*sin(roll)) + 0.14 * state.x;
     float cluster = smoothstep(-0.20, 0.58, patchField);
     float pressure = (0.22*uMusic.x + 0.23*uKick + 0.28*uGrip + 0.18*uCellDrag.z) * pole;
-    float breath = dot(uMusic, vec3(0.16*seed, 0.13*(1.0-seed), 0.08))
-                 * sin(uTravel * (0.64+0.25*seed) + 6.283*seed) + 0.10*state.x;
-    float original = min(1.0, aCellProfile.x);
-    float r = original + breath*original*(1.0-original);
-    float t = clamp((r-0.10)/0.90, 0.0, 1.0);
-    float cap = 1.0 - t*t*(3.0-2.0*t);
-    float capSlope = -6.0*t*(1.0-t)/0.90;
-    float wellWidth = 6.8+3.5*seed;
-    float hollow = mix(0.20+0.23*seed+0.10*pressure,0.075+0.055*seed,uMacro)*exp(-wellWidth*r*r);
-    float profile = cap*(1.0-hollow);
-    float slope = (capSlope*(1.0-hollow) + cap*2.0*wellWidth*r*hollow) * (1.0 + breath*(1.0-2.0*original));
-    float thickness = aCellSlope.w * (0.28 + 0.20*seed + pressure + 0.15*uLevel
-                                     + 0.16*uResonance.z*(0.5+0.5*sin(40.0*seed)))
-                                     * (0.42 + 0.58*cluster)*(1.0-0.43*uMacro);
-    float radius = body + thickness*profile;
-    gradient += thickness*slope*aCellSlope.xyz;
+    // Coalescence travels across the surface. Its spatial gradient is part
+    // of the surface normal, so highlights travel with the joining walls.
+    vec3 mergeAxis = normalize(vec3(-0.69,0.47,0.54));
+    float t = clamp((uMacro-0.125*(1.0+dot(d,mergeAxis)))/0.75,0.0,1.0);
+    float merge = t*t*(3.0-2.0*t);
+    float fineR, plateR;
+    vec4 fine = cellRelief(aCellSlope,aCellProfile,0.0,pressure,cluster,state.x,fineR);
+    vec4 plate = cellRelief(aPlateSlope,aPlateProfile,1.0,pressure,cluster,state.x,plateR);
+    vec4 relief = mix(fine,plate,merge);
+    float radius = body+relief.x;
+    gradient += relief.yzw - (plate.x-fine.x)*t*(1.0-t)*mergeAxis;
     gradient -= d*dot(d, gradient);
     vec3 shape = vec3(1.04 + 0.045*uKick, 0.96 + 0.065*uResonance.x, 0.99 - 0.025*uResonance.x);
     vec3 p = d*radius;
@@ -330,7 +377,8 @@ export const cellsVertex = surfaceHeader + rippleField + /* glsl */ `
     normal -= grad * (dot(shift,normal)/max(0.35,1.0+dot(grad,shift)));
     p += shift*influence;
     surface(transpose(rotation)*p*uCellWidth, transpose(rotation)*normal, 1.0);
-    vCell = vec4(r, seed, view.z, cluster);
+    vCell = vec4(mix(fineR,plateR,merge),mix(aCellProfile.y,aPlateProfile.y,merge),view.z,cluster);
+    vCellMorph = merge;
   }
 `;
 
@@ -370,10 +418,10 @@ const studioLight = filmEncoding + /* glsl */ `
 export const liquidFragment = /* glsl */ `
   precision highp float;
   uniform float uCloseup;
-  uniform float uMacro;
   in vec3 vNormal;
   in vec4 vCell;
   in float vCollar;
+  in float vCellMorph;
   in vec3 vSurface;
   out vec4 outColor;
 ` + studioLight + /* glsl */ `
@@ -396,7 +444,7 @@ export const liquidFragment = /* glsl */ `
     float r = vCell.x;
     float seed = vCell.y;
     float face = smoothstep(-0.08, 0.76, vCell.z);
-    float macro = smoothstep(0.31, 0.82, uMacro);
+    float macro = vCellMorph;
     float side = smoothstep(-0.85, 0.62, ray.y - 0.45*ray.x);
     float tint = 0.11 + 0.89*smoothstep(0.16,0.85,seed);
 
@@ -492,7 +540,12 @@ export const waterFragment = /* glsl */ `
   float reflectedStrip(vec3 origin, vec3 ray, float height, vec2 center, vec2 width) {
     float travel = (height-origin.z)/max(0.04,ray.z);
     vec2 uv = (origin.xy+travel*ray.xy-center)/width;
-    return exp(-uv.y*uv.y)*exp(-0.38*uv.x*uv.x) * smoothstep(0.04,0.16,ray.z);
+    uv.x *= 0.6164;
+    // Integrate the card over the reflected pixel footprint at grazing angles.
+    vec2 footprint = fwidth(uv);
+    vec2 variance = 1.0 + footprint*footprint/6.0;
+    return exp(-dot(uv,uv/variance))*inversesqrt(variance.x*variance.y)
+         * smoothstep(0.04,0.16,ray.z)*smoothstep(0.0,0.16,travel);
   }
 
   float reflectedPoles(vec3 p, vec3 ray) {
@@ -507,7 +560,7 @@ export const waterFragment = /* glsl */ `
       float across = abs(offset.x*along.y - offset.y*along.x);
       float column = 0.23 + pole.z*meniscus(across/pole.w).x;
       float rayHeight = p.z + distanceAlong*elevation;
-      float penumbra = 0.12 + 0.063*max(0.0, distanceAlong);
+      float penumbra = mix(0.34,0.12,uWaterMotion) + 0.063*max(0.0,distanceAlong);
       float inside = smoothstep(-penumbra, penumbra, column-rayHeight);
       shadow = max(shadow, inside*smoothstep(0.07, 0.34, distanceAlong));
     }
@@ -523,7 +576,7 @@ export const waterFragment = /* glsl */ `
                 + fine*capillary(k2, dot(k2,p) - 1.53*bend - 2.34*uTravel, 0.0011 + 0.0015*uMusic.z)
                 + fine*capillary(k3, dot(k3,p) + 2.11*bend + 3.38*uTravel, 0.0004 + 0.0008*uMusic.z);
     vec3 localN = normalize(transpose(normalMatrix)*normalize(vNormal));
-    localN = normalize(localN - vec3(slopes*localN.z*smoothstep(0.15,0.80,localN.z), 0.0));
+    localN = normalize(localN - vec3(uWaterMotion*slopes*localN.z*smoothstep(0.15,0.80,localN.z), 0.0));
     vec3 n = normalize(normalMatrix*localN);
     vec3 ray = reflect(vec3(0.0,0.0,-1.0), n);
     vec3 localRay = transpose(normalMatrix)*ray;
@@ -532,18 +585,19 @@ export const waterFragment = /* glsl */ `
 
     vec3 sky = normalize(vec3(-0.23,0.77,-0.59));
     float canopy = softbox(ray, sky, vec2(1.10,0.42));
-    float strip = softbox(ray, normalize(vec3(-0.12,0.71,-0.70)), vec2(1.32,0.072));
+    float restingPool = (1.0-uWaterMotion)*smoothstep(0.44,0.93,localN.z);
+    float strip = softbox(ray, normalize(vec3(-0.12,0.71,-0.70)), vec2(1.32,0.072+0.10*restingPool));
     float window = softbox(ray, normalize(vec3(0.54,0.38,0.75)), vec2(0.30,0.64));
     float flag = softbox(ray, normalize(vec3(0.08,0.44,-0.89)), vec2(0.91,0.17));
     float studio = (0.014 + 0.55*canopy + 0.25*strip + 0.80*window
-                   + 2.15*stripCore(strip) + 4.35*stripCore(window)) * (1.0 - 0.92*flag);
+                   + (2.15-1.68*restingPool)*stripCore(strip) + (4.35-3.30*restingPool)*stripCore(window)) * (1.0 - 0.92*flag);
     // The near side sees the black studio floor and the reflections of two
     // finite strip lights. Their apparent widths shrink with viewing distance.
     vec3 origin = vec3(p,vPool.z);
-    float longStrip = reflectedStrip(origin,localRay,2.65,vec2(-0.9,5.85),vec2(4.3,0.50));
-    float edgeStrip = reflectedStrip(origin,localRay,3.32,vec2(1.5,1.70),vec2(2.6,0.22));
+    float longStrip = reflectedStrip(origin,localRay,2.65,vec2(-0.9,5.85),vec2(4.3,0.50+0.48*restingPool));
+    float edgeStrip = reflectedStrip(origin,localRay,3.32,vec2(1.5,1.70),vec2(2.6,0.22+0.38*restingPool));
     float poolLight = 0.004 + 0.018*canopy*canopy + 0.22*longStrip + 0.21*edgeStrip
-                    + 1.30*stripCore(longStrip) + 2.60*stripCore(edgeStrip);
+                    + (1.30-1.04*restingPool)*stripCore(longStrip) + (2.60-2.35*restingPool)*stripCore(edgeStrip);
     float foreground = smoothstep(-0.20, 2.65, -p.y)*smoothstep(0.57,0.95,localN.z);
     studio = mix(studio, poolLight, foreground);
     float reflected = mix(studio, 0.002 + 0.024*strip, 0.86*occlusion);

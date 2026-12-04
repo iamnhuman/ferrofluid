@@ -31,7 +31,10 @@ export function attachTrackSeek(audio, range, ring, progress, resumePlayback) {
 
   function setDuration(seconds) {
     duration = Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
-    if (!duration) release();
+    if (!duration) {
+      release();
+      ring.removeAttribute("data-preview");
+    }
     range.disabled = !duration;
     range.max = String(duration);
     sync();
@@ -43,12 +46,25 @@ export function attachTrackSeek(audio, range, ring, progress, resumePlayback) {
     paint(target);
   }
 
-  function pointerTurn(event) {
+  function pointerTurn(event, rimOnly = false) {
     const box = ring.getBoundingClientRect();
-    const x = event.clientX - box.left - box.width / 2;
-    const y = event.clientY - box.top - box.height / 2;
-    if (Math.hypot(x, y) < box.width * 0.15) return null;
+    if (!box.width || !box.height) return null;
+    const x = (event.clientX - box.left) * 2 / box.width - 1;
+    const y = (event.clientY - box.top) * 2 / box.height - 1;
+    const radius = Math.hypot(x, y);
+    if (radius < (rimOnly ? 0.55 : 0.30) || (rimOnly && radius > 1)) return null;
     return (Math.atan2(x, -y) / (Math.PI * 2) + 1) % 1;
+  }
+
+  function preview(event) {
+    if (!event.isPrimary || drag) return;
+    const turn = duration && event.pointerType !== "touch" ? pointerTurn(event, true) : null;
+    if (turn === null) {
+      ring.removeAttribute("data-preview");
+      return;
+    }
+    ring.style.setProperty("--preview-turn", turn + "turn");
+    ring.setAttribute("data-preview", "");
   }
 
   // Unwrap the angle across twelve o'clock so the ends act like a linear slider.
@@ -73,9 +89,10 @@ export function attachTrackSeek(audio, range, ring, progress, resumePlayback) {
 
   ring.addEventListener("pointerdown", (event) => {
     if (!duration || drag || !event.isPrimary || event.button !== 0) return;
-    const turn = pointerTurn(event);
+    const turn = pointerTurn(event, true);
     if (turn === null) return;
     event.preventDefault();
+    ring.removeAttribute("data-preview");
     range.focus({ preventScroll: true });
     const current = audio.currentTime / duration;
     const onThumb = Math.abs(shortArc(turn - current)) < 0.04;
@@ -85,18 +102,23 @@ export function attachTrackSeek(audio, range, ring, progress, resumePlayback) {
     ring.setAttribute("data-dragging", "");
     dragTo(event, false);
   });
+  ring.addEventListener("pointerenter", preview);
+  ring.addEventListener("pointerleave", () => ring.removeAttribute("data-preview"));
   ring.addEventListener("pointermove", (event) => {
     if (drag?.id === event.pointerId) dragTo(event, false);
+    else preview(event);
   });
   ring.addEventListener("pointerup", (event) => {
     if (drag?.id !== event.pointerId) return;
     dragTo(event, true);
     const resume = drag.wasPlaying && drag.ended && drag.fraction < 1 && audio.paused;
     release();
+    preview(event);
     if (resume) resumePlayback();
   });
   for (const type of ["pointercancel", "lostpointercapture"]) {
     ring.addEventListener(type, (event) => {
+      if (type === "pointercancel" && event.isPrimary) ring.removeAttribute("data-preview");
       if (drag?.id !== event.pointerId) return;
       release();
       sync();

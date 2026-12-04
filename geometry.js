@@ -186,12 +186,9 @@ function shellCells(count) {
   });
 }
 
-export function cellShellMesh(count = 78) {
+function cellLayer(count) {
   const sites = shellCells(count);
   const coarse = count < 30;
-  const power = coarse ? 6 : 4;
-  const blendStart = coarse ? 0.28 : 0.42;
-  const blendWidth = 0.95 - blendStart;
   for (const site of sites) {
     const offset = site.radius * (0.06 + 0.18*site.seed);
     site.well = new Vector2(Math.cos(39*site.seed), Math.sin(39*site.seed)).multiplyScalar(offset);
@@ -203,12 +200,17 @@ export function cellShellMesh(count = 78) {
       return outward.divideScalar(outward.dot(p));
     });
   }
+  return { sites, power: coarse ? 6 : 4, blendStart: coarse ? 0.28 : 0.42, slopes: [], profiles: [] };
+}
+
+export function cellShellMesh(fineCount = 74, coarseCount = 17) {
+  const fine = cellLayer(fineCount), coarse = cellLayer(coarseCount);
   const positions = [];
-  const slopes = [];
-  const profiles = [];
-  const point = new Vector3();
-  const gradient = new Vector3();
-  const indices = tessellateCells(sites, coarse ? 32 : 23, coarse ? 12 : 8, 1, (site, x, y) => {
+  const point = new Vector3(), gradient = new Vector3();
+
+  function sample(layer, site, x, y, planeScale) {
+    const { power, blendStart, slopes, profiles } = layer;
+    const blendWidth = 0.95-blendStart;
     const { n, tangent, bitangent, radius, seed, edges, well, stretch } = site;
     // Each supporting plane has value one at its polygon edge. A smooth
     // maximum rounds the corners and gives an analytic slope inside the cell.
@@ -238,18 +240,33 @@ export function cellShellMesh(count = 78) {
     const circleWeight = length ? (1-mix)/(radius*length) : 0;
     dx = polygonWeight*dx + circleWeight*gx;
     dy = polygonWeight*dy + circleWeight*gy;
-    point.copy(n).addScaledVector(tangent, x).addScaledVector(bitangent, y);
     gradient.copy(tangent).multiplyScalar(dx).addScaledVector(bitangent, dy)
-      .addScaledVector(n, -(x * dx + y * dy)).multiplyScalar(point.length());
-    point.normalize();
-    positions.push(point.x, point.y, point.z);
+      .addScaledVector(n, -(x * dx + y * dy)).multiplyScalar(planeScale);
     slopes.push(gradient.x, gradient.y, gradient.z, radius);
     profiles.push(circular + (radial-circular)*mix, seed);
+  }
+
+  // Both reliefs live on one watertight shell. Sample the coarse polygon at
+  // the exact same material point as the fine well, including its derivative.
+  const indices = tessellateCells(fine.sites, 23, 8, 1, (site,x,y) => {
+    point.copy(site.n).addScaledVector(site.tangent,x).addScaledVector(site.bitangent,y);
+    const scale = point.length();
+    point.divideScalar(scale);
+    positions.push(point.x,point.y,point.z);
+    sample(fine,site,x,y,scale);
+    let plate = coarse.sites[0], closest = point.dot(plate.n);
+    for (let i = 1; i < coarse.sites.length; i++) {
+      const candidate = coarse.sites[i], alignment = point.dot(candidate.n);
+      if (alignment > closest) { plate = candidate; closest = alignment; }
+    }
+    sample(coarse,plate,point.dot(plate.tangent)/closest,point.dot(plate.bitangent)/closest,1/closest);
   });
   const geometry = new BufferGeometry();
   geometry.setAttribute("position", new BufferAttribute(new Float32Array(positions), 3));
-  geometry.setAttribute("aCellSlope", new BufferAttribute(new Float32Array(slopes), 4));
-  geometry.setAttribute("aCellProfile", new BufferAttribute(new Float32Array(profiles), 2));
+  for (const [name, layer] of [["Cell",fine],["Plate",coarse]]) {
+    geometry.setAttribute("a"+name+"Slope", new BufferAttribute(new Float32Array(layer.slopes),4));
+    geometry.setAttribute("a"+name+"Profile", new BufferAttribute(new Float32Array(layer.profiles),2));
+  }
   geometry.setIndex(indices);
   return geometry;
 }

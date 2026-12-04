@@ -169,12 +169,12 @@ export const sphereVertex = surfaceHeader + /* glsl */ `
     vec3 pole = normalize(uPointerPole.xyz);
     float toward = dot(site,pole);
     vec3 across = site - pole*toward;
-    float nearHand = uPointerPole.w*smoothstep(0.30+0.12*sound,0.86,toward);
+    float nearHand = uPointerPole.w*smoothstep(0.44+0.10*sound,0.85,toward);
     // Roots share a field bearing but keep their transverse normals. The
     // longest blades frame a fan of shorter tips even over the front face.
     vec3 handAxis = normalize((0.84+0.16*toward+0.10*uGrip)*pole + (1.15+0.30*seed)*across);
-    float extension = 0.78+0.36*smoothstep(1.15,3.45,length(uPointerPole.xyz))+0.17*uGrip;
-    float reach = extension*(0.26+1.05*height+0.55*aSite.z);
+    float extension = length(uPointerPole.xyz) + 0.17*uGrip;
+    float reach = extension*(0.08 + 0.73*height + 0.35*max(0.0,height-0.90));
     float crownWeight = 1.0-sound*(uBursts[0].w+uBursts[1].w);
     vec3 displacement = mix(crownAxis*crown*crownWeight,handAxis*reach,nearHand);
     displacement += radialAxis*radial*(1.0-0.50*nearHand);
@@ -508,16 +508,24 @@ export const liquidFragment = /* glsl */ `
     plate *= 0.32+0.68*smoothstep(0.012,0.080,plate);
     light = mix(light,0.38*light+1.46*plate,macro);
     float seam = smoothstep(0.74, 0.95, r);
-    float slit = softbox(ray, normalize(vec3(0.81, 0.31, -0.46)), vec2(0.23, 0.039))
-               + softbox(ray, normalize(vec3(-0.68, 0.64, -0.36)), vec2(0.038, 0.20));
-    light += seam*(0.28*slit + 1.75*stripCore(slit));
-    float crease = (r-0.92)/(0.017 + fwidth(r));
+    vec3 rightPanel = normalize(vec3(0.81, 0.31, -0.46));
+    vec3 leftPanel = normalize(vec3(-0.68, 0.64, -0.36));
+    vec2 slitSize = vec2(0.23,0.064);
+    float slit = softbox(ray,rightPanel,slitSize) + softbox(ray,leftPanel,slitSize.yx);
+    float core = softbox(ray,rightPanel,0.5*slitSize) + softbox(ray,leftPanel,0.5*slitSize.yx);
+    light += seam*(0.19*slit + 0.86*core);
+    // Convolve the reflected strip with the pixel footprint. The integrated
+    // energy stays constant when a crease rolls almost edge-on.
+    vec2 dr = vec2(dFdx(r),dFdy(r));
+    float creaseWidth = 0.024;
+    float variance = creaseWidth*creaseWidth + dot(dr,dr)/6.0;
+    float crease = creaseWidth*inversesqrt(variance)*exp(-(r-0.92)*(r-0.92)/variance);
     float seamCard = softbox(ray, normalize(vec3(-0.59, 0.46, 0.67)), vec2(0.34, 0.074))
                    + 0.68*softbox(ray, normalize(vec3(0.52, -0.19, 0.83)), vec2(0.062, 0.26));
-    light += exp(-crease*crease)*(0.60*seamCard + 2.5*stripCore(seamCard));
+    light += crease*(0.49*seamCard + 1.65*stripCore(seamCard));
     float rim = pow(1.0 - clamp(n.z, 0.0, 1.0), 3.8);
     float sideCard = softbox(ray, normalize(vec3(-0.46,0.36,-0.81)), vec2(1.20,0.39));
-    light += rim*(0.013+(0.25+0.32*macro)*sideCard);
+    light += rim*(0.20+0.28*macro)*sideCard;
 
     // Limit the crown glint to one small reflection per cup, including when
     // a face turns away or its projected size drops below a pixel.
@@ -547,12 +555,17 @@ export const liquidFragment = /* glsl */ `
     // Black flags leave the opposite face and the belly of the drop in shadow.
     vec2 key = reflectedCard(ray,vec3(1.44,1.46,2.08),vec2(0.88,1.25));
     vec2 strip = reflectedCard(ray,vec3(-1.54,1.90,-0.68),vec2(1.12,0.26));
+    vec2 overhead = reflectedCard(ray,vec3(-0.14,1.28,2.80),vec2(1.35,0.36));
     float shoulder = pow(max(0.0, dot(n, normalize(vec3(-0.44, 0.80, 0.39)))), 6.0);
     float topLight = fresnel*(0.23*ceiling + 0.12*edge + 1.18*stripCore(edge));
-    float needleLight = (0.005+0.62*blade)*(0.17*key.x + 2.4*stripCore(key.y)
+    float needleLight = (0.005+0.62*blade)*(0.13*key.x + 3.0*stripCore(key.y)
                        + 0.09*strip.x + 1.78*stripCore(strip.y));
     float collarCard = softbox(ray, normalize(vec3(-0.37,0.56,0.74)), vec2(0.73,0.27));
-    float collarLight = vCollar*(0.44*collarCard + 1.46*stripCore(collarCard));
+    float collarLight = vCollar*(0.42*collarCard + 3.20*stripCore(collarCard));
+    float frontFill = smoothstep(0.26,1.28,vSurface.z);
+    needleLight += frontFill*min(1.0,blade+0.85*vCollar)*(0.43*overhead.x+3.8*stripCore(overhead.x));
+    float frontPanel = softbox(ray,normalize(vec3(-0.16,0.27,0.95)),vec2(0.84,0.29));
+    needleLight += frontFill*(blade+0.44*vCollar)*frontPanel*frontPanel*(0.27+2.35*frontPanel*frontPanel);
     float floorBounce = 0.016*softbox(ray,normalize(vec3(-0.12,-0.70,-0.71)),vec2(1.18,0.30));
     float ink = 0.0011 + topLight + needleLight + collarLight + floorBounce + (0.027+0.014*blade)*shoulder;
     outColor = vec4(exposeFilm(ink), 1.0);
@@ -709,19 +722,23 @@ export const studioFragment = /* glsl */ `
   }
 `;
 
-const focusBands = /* glsl */ `
-  uniform highp sampler2D uPicture;
-  uniform highp sampler2D uDepth;
+const apertureSettings = /* glsl */ `
   uniform vec2 uPixel;
-  uniform float uFocus;
-  uniform float uAperture;
   uniform bool uSoftenSilhouette;
-  uniform vec3 uClip;  // Camera z, near plane, far plane.
 
   // Distances are in film pixels at a 900-pixel image height.
   vec2 apertureRadii() {
-    return uSoftenSilhouette ? vec2(4.25,9.6) : vec2(4.8,16.5);
+    return uSoftenSilhouette ? vec2(4.6,13.6) : vec2(4.8,16.5);
   }
+`;
+
+const focusBands = apertureSettings + /* glsl */ `
+  uniform highp sampler2D uPicture;
+  uniform highp sampler2D uDepth;
+  uniform float uFocus;
+  uniform float uAperture;
+  uniform vec3 uClip;  // Camera z, near plane, far plane.
+  uniform vec2 uFilmExtent;  // Half-width and half-height at the drop centre.
 
   float filmDepth(ivec2 p, float coverage) {
     float depth = texelFetch(uDepth,p,0).x;
@@ -741,86 +758,135 @@ const focusBands = /* glsl */ `
     return mix(uClip.y,uClip.z,depth);
   }
 
-  vec3 focusWeights(float depth, vec2 uv) {
+  float signedDefocus(float depth, vec2 uv) {
     float distanceToLens = eyeDistance(depth);
     float z = uClip.x-distanceToLens;
-    float focusPlane = uFocus;
-    if (uSoftenSilhouette) focusPlane += dot(uv-0.5,vec2(-0.78,0.34));
-    float miss = max(0.0,abs(z-focusPlane) - (uSoftenSilhouette ? 0.28 : 0.12));
-    if (uSoftenSilhouette) miss *= (uClip.x-focusPlane)/distanceToLens;
-    float blur = (uSoftenSilhouette ? 0.4 : 2.45) + uAperture*(uSoftenSilhouette ? 9.6 : 6.8)*miss;
+    if (!uSoftenSilhouette) return 7.5*uAperture*(z-uFocus);
+    vec2 point = (2.0*uv-1.0)*uFilmExtent*(distanceToLens/uClip.x);
+    float focusPlane = uFocus + dot(point,vec2(0.27,0.075));
+    return 14.5*uAperture*(z-focusPlane)*(uClip.x-focusPlane)/distanceToLens;
+  }
+
+  vec3 focusWeights(float coc) {
+    float blur = uSoftenSilhouette ? abs(coc) : sqrt(coc*coc+4.0);
     vec2 radii = apertureRadii();
-    float sharp = 1.0-smoothstep(0.55,radii.x,blur);
-    float wide = smoothstep(radii.x,radii.y+(uSoftenSilhouette ? 2.0 : 0.0),blur);
+    float sharp = 1.0-smoothstep(0.45,radii.x,blur);
+    float wide = smoothstep(radii.x,radii.y,blur);
     return vec3(sharp,1.0-sharp-wide,wide);
   }
 `;
 
-// Downsample premultiplied radiance and coverage independently for each blur
-// radius. A needle in focus contributes nothing to the wide aperture image.
+// Split linear radiance and coverage before filtering. A defocused foreground
+// can then spread across a focused blade; a background reflection stays behind it.
 export const defocusFragment = /* glsl */ `
   precision highp float;
   precision highp int;
-  layout(location=0) out vec4 middle;
-  layout(location=1) out vec4 wide;
+  layout(location=0) out vec4 farMiddle;
+  layout(location=1) out vec4 farWide;
+  layout(location=2) out vec4 nearMiddle;
+  layout(location=3) out vec4 nearWide;
 ` + focusBands + /* glsl */ `
   void main() {
     ivec2 origin = 2*ivec2(gl_FragCoord.xy);
     ivec2 limit = textureSize(uPicture,0)-1;
-    middle = vec4(0.0);
-    wide = vec4(0.0);
+    farMiddle = farWide = nearMiddle = nearWide = vec4(0.0);
     for (int j=0; j<2; j++) for (int i=0; i<2; i++) {
       ivec2 p = min(origin+ivec2(i,j),limit);
       vec4 film = texelFetch(uPicture,p,0);
       float depth = filmDepth(p,film.a);
-      vec3 weights = focusWeights(depth,(vec2(p)+0.5)*uPixel);
-      middle += 0.25*film*weights.y;
-      wide += 0.25*film*weights.z;
+      float coc = signedDefocus(depth,(vec2(p)+0.5)*uPixel);
+      vec3 weights = focusWeights(coc);
+      float near = smoothstep(-2.0,2.0,coc);
+      vec4 front = 0.25*near*film;
+      vec4 back = 0.25*(1.0-near)*film;
+      farMiddle += back*weights.y;
+      farWide += back*weights.z;
+      nearMiddle += front*weights.y;
+      nearWide += front*weights.z;
     }
+  }
+`;
+
+export const apertureFragment = /* glsl */ `
+  precision highp float;
+  uniform highp sampler2D uFarMiddle;
+  uniform highp sampler2D uFarWide;
+  uniform highp sampler2D uNearMiddle;
+  uniform highp sampler2D uNearWide;
+  layout(location=0) out vec4 farFilm;
+  layout(location=1) out vec4 nearFilm;
+` + apertureSettings + /* glsl */ `
+  // An apodized circular aperture. The footprint of each sample is filtered
+  // before summation to give even a subpixel glint a continuous falloff.
+  vec4 blurLayer(highp sampler2D layer, vec2 uv, vec2 radius, float lod) {
+    vec2 x = vec2(0.65*radius.x,0.0), y = vec2(0.0,0.65*radius.y);
+    vec2 a = 0.7071*(x+y), b = 0.7071*(x-y);
+    vec4 c = 0.20*textureLod(layer,uv,lod);
+    c += 0.10*(textureLod(layer,uv+x,lod)+textureLod(layer,uv-x,lod)
+              +textureLod(layer,uv+y,lod)+textureLod(layer,uv-y,lod));
+    c += 0.10*(textureLod(layer,uv+a,lod)+textureLod(layer,uv-a,lod)
+              +textureLod(layer,uv+b,lod)+textureLod(layer,uv-b,lod));
+    return c;
+  }
+
+  void main() {
+    vec2 size = vec2(textureSize(uFarMiddle,0));
+    vec2 uv = gl_FragCoord.xy/size;
+    vec2 radii = apertureRadii();
+    vec2 radiusInTexels = radii*(0.5/(900.0*uPixel.y));
+    vec2 lod = log2(max(vec2(1.0),0.84*radiusInTexels));
+    vec2 middle = radiusInTexels.x/size, wide = radiusInTexels.y/size;
+    vec4 front = blurLayer(uNearMiddle,uv,middle,lod.x) + blurLayer(uNearWide,uv,wide,lod.y);
+    vec4 back = blurLayer(uFarMiddle,uv,middle,lod.x) + blurLayer(uFarWide,uv,wide,lod.y);
+    nearFilm = front/max(1.0,front.a);
+    farFilm = back/max(1.0,back.a);
   }
 `;
 
 export const lensFragment = /* glsl */ `
   precision highp float;
-  uniform highp sampler2D uMiddle;
-  uniform highp sampler2D uWide;
+  uniform highp sampler2D uFarFilm;
+  uniform highp sampler2D uNearFilm;
   uniform float uStudio;
   uniform bool uLayered;
   in vec2 vScreen;
   out vec4 outColor;
 ` + filmEncoding + studioExposure + focusBands + /* glsl */ `
-  // An apodized circular aperture. The footprint of each sample is filtered
-  // before summation to give even a subpixel glint a continuous falloff.
-  vec4 blurLayer(highp sampler2D layer, vec2 uv, vec2 radius, float lod) {
-    vec2 x = vec2(radius.x,0.0), y = vec2(0.0,radius.y);
-    vec4 c = 0.16*textureLod(layer,uv,lod);
-    c += 0.112*(textureLod(layer,uv+0.47*x,lod)+textureLod(layer,uv-0.47*x,lod)
-               +textureLod(layer,uv+0.47*y,lod)+textureLod(layer,uv-0.47*y,lod));
-    vec2 a = 0.53*(x+y), b = 0.53*(x-y);
-    c += 0.068*(textureLod(layer,uv+a,lod)+textureLod(layer,uv-a,lod)
-               +textureLod(layer,uv+b,lod)+textureLod(layer,uv-b,lod));
-    c += 0.030*(textureLod(layer,uv+x,lod)+textureLod(layer,uv-x,lod)
-               +textureLod(layer,uv+y,lod)+textureLod(layer,uv-y,lod));
-    return c;
+  // Integrate the focused part of a moving cell over a small tent. Filtering
+  // its coverage with its radiance keeps subpixel folds from flashing at a rim.
+  vec4 cellFocus(ivec2 centre, vec4 sharp) {
+    ivec2 limit = textureSize(uPicture,0)-1;
+    vec4 sum = 0.25*sharp;
+    for (int y=-1; y<=1; y++) for (int x=-1; x<=1; x++) {
+      if (x==0 && y==0) continue;
+      ivec2 p = clamp(centre+ivec2(x,y),ivec2(0),limit);
+      vec4 src = texelFetch(uPicture,p,0);
+      float coc = signedDefocus(filmDepth(p,src.a),(vec2(p)+0.5)*uPixel);
+      sum += ((x==0 || y==0) ? 0.125 : 0.0625)*src*focusWeights(coc).x;
+    }
+    return sum;
   }
 
   vec3 layeredFilm(vec2 uv, float depth, vec4 source) {
-    vec4 sharp = source*focusWeights(depth,uv).x;
-    if (sharp.a >= 1.0) return sharp.rgb;
-    vec2 scale = vec2(textureSize(uPicture,0))/(2.0*vec2(textureSize(uMiddle,0)));
-    vec2 filmPixel = vec2(uPixel.x/uPixel.y,1.0)*scale/900.0;
-    float pixelsPerUnit = 0.5/(900.0*uPixel.y);
+    float coc = signedDefocus(depth,uv);
+    vec4 sharp = source*focusWeights(coc).x;
+    if (!uSoftenSilhouette) sharp = cellFocus(ivec2(gl_FragCoord.xy),sharp);
+    vec2 coords = gl_FragCoord.xy/(2.0*vec2(textureSize(uFarFilm,0)));
+    vec4 front = texture(uNearFilm,coords);
+    vec4 back = texture(uFarFilm,coords);
     vec2 radii = apertureRadii();
-    float middleRadius = radii.x, wideRadius = radii.y;
-    vec4 soft = blurLayer(uMiddle,uv*scale,filmPixel*middleRadius,log2(max(1.0,0.66*middleRadius*pixelsPerUnit)))
-              + blurLayer(uWide,uv*scale,filmPixel*wideRadius,log2(max(1.0,0.66*wideRadius*pixelsPerUnit)));
-    // Defocus changes the silhouette's coverage. Well inside it, fluctuations
-    // in the relative band weights must never open a hole onto the backdrop.
-    float surrounding = textureLod(uPicture,uv,log2(max(1.0,3.3*wideRadius*pixelsPerUnit))).a;
-    float interior = source.a*smoothstep(0.90,0.998,surrounding);
-    float coverage = mix(min(1.0,sharp.a+soft.a),1.0,interior);
-    vec3 softColour = soft.a > 0.0001 ? soft.rgb/soft.a : source.rgb/max(0.0001,source.a);
-    return sharp.rgb + (coverage-sharp.a)*softColour + (1.0-coverage)*studioFilm(vScreen,uStudio,uSoftenSilhouette);
+    float farCoverage = min(1.0-sharp.a,back.a);
+    float coverage = sharp.a+farCoverage;
+    vec3 covered = sharp.rgb + back.rgb*(farCoverage/max(0.0001,back.a));
+    // The colour hidden by a near blade is unknown. Inside the drop extend
+    // the underlying film into the gap; at the silhouette use the studio.
+    float support = clamp(abs(coc),radii.x,radii.y);
+    vec4 surround = textureLod(uPicture,uv,log2(max(1.0,support/(900.0*uPixel.y))));
+    vec3 fill = mix(surround.rgb/max(0.0001,surround.a),covered/max(0.0001,coverage),
+                    smoothstep(0.01,0.12,coverage));
+    vec3 background = mix(studioFilm(vScreen,uStudio,uSoftenSilhouette),fill,smoothstep(0.90,0.998,surround.a));
+    vec3 behind = covered + (1.0-coverage)*background;
+    return front.rgb + (1.0-front.a)*behind;
   }
 
   const vec2 pupil[10] = vec2[10](

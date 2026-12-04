@@ -212,5 +212,6 @@ export function createCellSurface() {
     }
   }
   update(0);
-  return { geometry: new SphereGeometry(1, 256, 160), sites, update };
+  // In the macro shot a single folded rim spans hundreds of screen pixels.
+  return { geometry: new SphereGeometry(1, 320, 208), sites, update };
 }

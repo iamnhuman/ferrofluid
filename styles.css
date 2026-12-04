@@ -208,14 +208,16 @@ button {
 }
 
 .mode:hover input:enabled + span,
-.control:enabled:hover,
-.track-play:enabled:hover {
+.control:enabled:hover {
   background: var(--control-accent);
   color: #10261f;
 }
 
-.track-play:enabled:hover {
-  box-shadow: 0 0 0 2px var(--control-accent);
+.track-play:enabled:is(:hover, :focus-visible, :active) {
+  background: #fff;
+  color: #171717;
+  box-shadow: 0 0 0 2px #fff;
+  outline-color: #fff;
 }
 
 @media (pointer: coarse) {

@@ -18,7 +18,7 @@ import {
 } from "./vendor/three.module.min.js";
 import { createCellSurface, sphereMesh } from "./geometry.js";
 import { createSurfaceField } from "./surface-field.js";
-import { cellsVertex, defocusFragment, edgeVertex, lensFragment, liquidFragment, peakVertex, sphereVertex, studioFragment, studioVertex, waterFragment } from "./shaders.js";
+import { apertureFragment, cellsVertex, defocusFragment, edgeVertex, lensFragment, liquidFragment, peakVertex, sphereVertex, studioFragment, studioVertex, waterFragment } from "./shaders.js";
 
 // Low and high registers are interleaved across the pool. Each meniscus has
 // its own mechanical response and sensitivity to the attack of a note.
@@ -47,9 +47,11 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     generateMipmaps: true,
   });
   const layers = new WebGLRenderTarget(1, 1, {
-    count: 2, depthBuffer: false, minFilter: LinearMipmapLinearFilter, generateMipmaps: true,
+    count: 4, depthBuffer: false, minFilter: LinearMipmapLinearFilter, generateMipmaps: true,
   });
+  const blurred = new WebGLRenderTarget(1, 1, { count: 2, depthBuffer: false });
   const pixel = new Vector2(1, 1);
+  const filmExtent = new Vector2();
   const drawingSize = new Vector2();
   const focus = { value: 1.04 };
   const aperture = { value: 0.40 };
@@ -59,6 +61,7 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
   const optics = {
     uPicture: { value: film.texture }, uDepth: { value: film.depthTexture }, uPixel: { value: pixel },
     uFocus: focus, uAperture: aperture, uSoftenSilhouette: softenSilhouette, uClip: { value: clip },
+    uFilmExtent: { value: filmExtent },
   };
   const screen = new PlaneGeometry(2, 2);
   function screenPass(fragmentShader, uniforms) {
@@ -71,8 +74,11 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     return pass;
   }
   const separateFocus = screenPass(defocusFragment, optics);
+  const blurAperture = screenPass(apertureFragment, { uPixel: optics.uPixel, uSoftenSilhouette: softenSilhouette,
+    uFarMiddle: { value: layers.textures[0] }, uFarWide: { value: layers.textures[1] },
+    uNearMiddle: { value: layers.textures[2] }, uNearWide: { value: layers.textures[3] } });
   const shot = screenPass(lensFragment, { ...optics, uStudio: studio, uLayered: layered,
-    uMiddle: { value: layers.textures[0] }, uWide: { value: layers.textures[1] } });
+    uFarFilm: { value: blurred.textures[0] }, uNearFilm: { value: blurred.textures[1] } });
 
   const pointer = new Vector2();
   const hand = new Vector2();
@@ -88,10 +94,15 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
   const field = createSurfaceField(renderer, camera, studioVertex, magnet, returnPole, forces);
   const axis = new Vector3();
   const crownField = new Vector3(0,1,0);
+  const fieldHand = new Vector2();
+  const fieldVelocity = new Vector2();
   const sphereHand = new Vector2();
   const sphereHandVelocity = new Vector2();
+  const delayedHand = new Vector2();
+  const handTrail = [];
   const handDirection = new Vector3();
   const crownDirection = new Vector3();
+  const cameraFacing = new Vector3(0,0,1);
   const turn = new Quaternion();
   const needleBursts = new Float32Array(8);
   const pointerPole = new Vector4(0,1,1,0);
@@ -155,6 +166,7 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     uBursts: { value: needleBursts },
   });
   const freeAngles = sphere.rotation.clone();
+  const frontalPose = new Quaternion().setFromEuler(freeAngles.set(Math.PI/2,0,-0.24,"ZXY"));
   const tipProfile = [[0,0], [0.017,0.043], [0.051,0.14], [0.104,0.32], [0.151,0.56], [0.196,1]];
   const tipGeometry = new LatheGeometry(tipProfile.map(([r,y]) => new Vector2(r,y)), 14);
   const leftTip = liquid(tipGeometry, edgeVertex, {});
@@ -231,6 +243,41 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     followStep.subVectors(target,point).multiplyScalar(dt*frequency*frequency);
     speed.add(followStep).multiplyScalar(1/(1+dt*frequency*(drag+dt*frequency)));
     point.addScaledVector(speed,dt);
+  }
+
+  // Project the hand onto the near hemisphere in scene units. Beyond the
+  // limb the hyperbolic continuation keeps the direction and slope continuous.
+  function sphereBearing(point, size, direction) {
+    const x = (halfWidth*point.x-sphere.position.x)/size;
+    const y = (camera.top*point.y-sphere.position.y)/size;
+    const hx = (1.07*x + 1.03)/0.90;
+    const hy = (y - 0.07*x - 0.13)/0.90;
+    const r = Math.hypot(hx,hy);
+    const z = r < Math.SQRT1_2 ? Math.sqrt(1-r*r) : 0.5/r;
+    direction.set(hx,hy,z).normalize();
+    return r;
+  }
+
+  function resetSphereHand() {
+    handTrail.length = 0;
+    fieldHand.copy(pointer);
+    sphereHand.copy(pointer);
+    fieldVelocity.set(0,0);
+    sphereHandVelocity.set(0,0);
+  }
+
+  function moveSphereHand(time, dt) {
+    // The skin feels the field immediately. The bulk retraces the same curve
+    // a little later, including when the hand sweeps around the optical axis.
+    const when = time-0.12;
+    let sample;
+    while (handTrail.length > 1 && handTrail[1].z <= when) sample = handTrail.shift();
+    handTrail.push((sample ?? new Vector3()).set(pointer.x,pointer.y,time));
+    const a = handTrail[0], b = handTrail[1] ?? a;
+    const t = Math.max(0,Math.min(1,(when-a.z)/Math.max(0.0001,b.z-a.z)));
+    delayedHand.set(a.x+t*(b.x-a.x),a.y+t*(b.y-a.y));
+    followPoint(fieldHand,pointer,fieldVelocity,28,1.68,dt);
+    followPoint(sphereHand,delayedHand,sphereHandVelocity,29,1.70,dt);
   }
 
   function requestFrame() {
@@ -480,38 +527,36 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
       const follow = 1-Math.exp(-dt*9.0);
       sphere.position.x += (targetX*(1-0.66*sound)-sphere.position.x)*follow;
       sphere.position.y += (targetY*(1-0.72*sound)-sphere.position.y)*follow;
-      followPoint(sphereHand,pointer,sphereHandVelocity,14,1.74,dt);
-      // The reference views the magnet obliquely. Its frontal bearing falls
-      // left of the drop's centre, leaving blade profiles visible across its face.
-      const trackballRadius = 0.80*size;
-      const offAxis = 0.85*size*(1-0.72*sphereHand.x**4);
-      const hx = (halfWidth*sphereHand.x-sphere.position.x+offAxis)/trackballRadius;
-      const hy = (camera.top*sphereHand.y-sphere.position.y)/trackballRadius;
-      const r = Math.hypot(hx,hy);
-      // A virtual trackball continues onto a tangent hyperbola beyond the rim.
-      // Transport the existing orientation so a sweep across the face tips the
-      // crown through depth and keeps each blade rooted in the same material.
-      const z = r < Math.SQRT1_2 ? Math.sqrt(1-r*r) : 0.5/r;
-      handDirection.set(hx,hy,z).normalize();
+      if (usingPointer) moveSphereHand(time,dt);
+      const handRadius = sphereBearing(sphereHand,size,handDirection);
       if (usingPointer) {
-        crownDirection.copy(crownField).applyQuaternion(sphere.quaternion);
-        turn.setFromUnitVectors(crownDirection,handDirection).multiply(sphere.quaternion);
-        sphere.quaternion.slerp(turn,1-Math.exp(-dt*8.4));
+        turn.setFromUnitVectors(cameraFacing,handDirection).multiply(frontalPose);
+        sphere.quaternion.slerp(turn,1-Math.exp(-dt*(10+14*pointerPole.w)));
       } else {
         freeAngles.set(Math.asin(axis.z),0.15*Math.sin(phase*0.39)+0.15*resonance.y,heading,"ZXY");
         sphere.quaternion.slerp(turn.setFromEuler(freeAngles),1-Math.exp(-dt*7.2));
       }
       crownDirection.copy(crownField).applyQuaternion(sphere.quaternion);
-      handDirection.lerp(crownDirection,0.54).normalize();
+      sphereBearing(fieldHand,size,handDirection);
+      handDirection.lerp(crownDirection,0.87).normalize();
       handDirection.applyQuaternion(turn.copy(sphere.quaternion).invert());
-      handDirection.multiplyScalar(1.15+Math.min(2.30,0.68*r));
+      // A rapid sweep across the face first unloads the old needles. The
+      // projecting shafts grow again as the bulk catches the moving field.
+      const dx = (fieldHand.x-sphereHand.x)*halfWidth/size;
+      const dy = (fieldHand.y-sphereHand.y)*camera.top/size;
+      const slip = Math.hypot(dx,dy);
+      const miss = Math.abs(crownDirection.x*dy-crownDirection.y*dx)/Math.max(slip,0.001);
+      const crossing = Math.exp(-((miss/0.60)**4));
+      const unload = Math.min(1,slip/0.80)*Math.max(0,(crownDirection.z-0.67)/0.33)**1.4*crossing;
+      const reach = (0.86 + 0.72*handRadius*handRadius/(0.64+handRadius*handRadius))*(1-0.91*unload);
+      handDirection.multiplyScalar(reach);
       const weight = pointerPole.w + (Number(usingPointer)-pointerPole.w)*(1-Math.exp(-dt*(usingPointer ? 18 : 6)));
       pointerPole.set(handDirection.x,handDirection.y,handDirection.z,weight);
       updateEdgeTips(phase);
       const rack = drive*(0.30*Math.sin(0.72*phase) + 0.17*resonance.y + 0.16*kick.value);
-      const focalDepth = size*((1-sound)*(0.50+0.96*crownDirection.z)+sound*0.53+0.34*rack);
+      const focalDepth = size*(0.52 + 0.41*(1-sound)*crownDirection.z + 0.24*rack);
       focus.value += (focalDepth-focus.value)*(1-Math.exp(-dt*5.0));
-      aperture.value = 0.68-0.11*sound;
+      aperture.value = 0.93-0.13*sound;
     } else if (mode === "peak") {
       crest.set(magnet.x * Math.min(halfWidth * (usingPointer ? 0.17 : 0.13), 1.4), magnet.y * 0.56);
       const excitation = Math.max(audioActive ? drive : 0, pressed ? shared.uGrip.value*0.78 : 0);
@@ -559,6 +604,8 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     if (layered.value) {
       renderer.setRenderTarget(layers);
       renderer.render(separateFocus,camera);
+      renderer.setRenderTarget(blurred);
+      renderer.render(blurAperture,camera);
     }
     renderer.setRenderTarget(null);
     renderer.render(shot, camera);
@@ -578,6 +625,7 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     const aspect = width / height;
     const halfHeight = Math.max(2.66, 1.43 / aspect);
     halfWidth = halfHeight * aspect;
+    filmExtent.set(halfWidth,halfHeight);
     camera.left = -halfWidth;
     camera.right = halfWidth;
     camera.top = halfHeight;
@@ -595,6 +643,7 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     renderer.getDrawingBufferSize(drawingSize);
     film.setSize(drawingSize.x, drawingSize.y);
     layers.setSize(Math.ceil(drawingSize.x/2),Math.ceil(drawingSize.y/2));
+    blurred.setSize(layers.width,layers.height);
     pixel.set(1 / drawingSize.x, 1 / drawingSize.y);
     requestFrame();
   }
@@ -608,7 +657,7 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     cells.visible = mode === "cells";
     studio.value = cells.visible ? 0 : 1;
     layered.value = !peak.visible;
-    aperture.value = cells.visible ? 0.96 : mode === "sphere" ? 0.68 : 0.24;
+    aperture.value = cells.visible ? 0.96 : mode === "sphere" ? 0.93 : 0.24;
     softenSilhouette.value = sphere.visible;
     const activeCamera = sphere.visible ? dropCamera : camera;
     clip.set(activeCamera.position.z,activeCamera.near,activeCamera.far);
@@ -620,14 +669,13 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
       magnet.set(mode === "sphere" ? 0.26 : 0, mode === "sphere" ? 0.84 : 0);
     }
     if (sphere.visible) {
-      azimuth = 1.27; facing = 0.42; focus.value = 1.0;
+      azimuth = 1.27; facing = 0.42; focus.value = 0.65;
       pointerPole.w = 0;
       radialField.value = 0;
       burstStart = -Infinity;
       needleBursts.fill(0);
       sphere.rotation.set(0.36,0,azimuth-Math.PI/2,"ZXY");
-      sphereHand.copy(pointer);
-      sphereHandVelocity.set(0,0);
+      resetSphereHand();
       sphere.scale.setScalar(1.055);
       sphere.position.set(0,-0.32,0);
     }
@@ -667,10 +715,7 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     move(x, y) {
       if (mode === "cells" && usingPointer) cellScrub += 1.95*(x-pointer.x)+0.30*(y-pointer.y);
       pointer.set(x, y);
-      if (!usingPointer) {
-        sphereHand.copy(pointer);
-        sphereHandVelocity.set(0,0);
-      }
+      if (!usingPointer) resetSphereHand();
       usingPointer = true;
       fieldTail = 2.4;
       requestFrame();

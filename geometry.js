@@ -50,12 +50,14 @@ function sphericalCells(detail, jitterAmount) {
       const next = ordered[(edge + 1) % ordered.length].p;
       return Math.abs(p.cross(next)) / p.distanceTo(next);
     }));
-    return { n, tangent, bitangent, project, ordered, radius, seed };
+    // Keep the circular foot just inside the polygon, including at tangent edges.
+    return { n, project, ordered, radius: 0.98*radius, seed };
   });
 }
 
-function tessellateCells(sites, radialSegments, arcSegments, exponent, vertex) {
+function tessellateCells(sites, radialSegments, arcSegments, vertex) {
   const indices = [];
+  const innerRows = radialSegments - 3;
   let count = 0;
   for (const site of sites) {
     const { ordered, project } = site;
@@ -64,16 +66,21 @@ function tessellateCells(sites, radialSegments, arcSegments, exponent, vertex) {
       const a = ordered[edge];
       const b = ordered[(edge + 1) % ordered.length];
       for (let col = 0; col < arcSegments; col++) {
-        ring.push(project(a.corner.clone().lerp(b.corner, col / arcSegments)));
+        const edgePoint = project(a.corner.clone().lerp(b.corner, col / arcSegments));
+        const foot = edgePoint.clone().setLength(site.radius);
+        ring.push({ foot, edgePoint });
       }
     }
     const centre = count++;
     vertex(site, 0, 0);
     for (let row = 1; row <= radialSegments; row++) {
-      const r = (row / radialSegments) ** exponent;
+      const inner = 1 - (1 - Math.min(1, row / innerRows)) ** 1.35;
+      const outer = Math.max(0, row - innerRows) / (radialSegments - innerRows);
       const first = count;
       for (let col = 0; col < ring.length; col++) {
-        vertex(site, ring[col].x * r, ring[col].y * r);
+        const { foot, edgePoint } = ring[col];
+        vertex(site, foot.x * inner + (edgePoint.x - foot.x) * outer,
+                     foot.y * inner + (edgePoint.y - foot.y) * outer);
         count++;
         const a = first + col, b = first + (col + 1) % ring.length;
         if (row === 1) indices.push(centre, a, b);
@@ -122,33 +129,15 @@ export function sphereMesh(detailed = false) {
   for (const i of spreadSites(sites.map(site => site.n), 34, 3)) {
     sites[i].reach = 1.20 + 0.58*sites[i].seed;
   }
-  function vertex({ n, seed, radius, height, reach }, x, y, sleeve) {
+  const indices = tessellateCells(sites, detailed ? 32 : 23, detailed ? 10 : 7, ({ n, seed, radius, height, reach }, x, y) => {
     directions.push(n.x, n.y, n.z);
-    cells.push(x, y, height, sleeve);
+    cells.push(x, y, height);
     seeds.push(seed, radius, reach);
-  }
-  const indices = tessellateCells(sites, detailed ? 32 : 23, detailed ? 10 : 7, 1.04,
-    (site, x, y) => vertex(site, x, y, -1));
-  // A long needle can meet an opposing point from outside the frame. Give
-  // both sides of that contact the very same site, depth and deformation.
-  const sides = detailed ? 16 : 12;
-  for (const site of sites) {
-    if (site.height < 1.45 && site.reach < 1.20) continue;
-    for (const t of [0, 0.12, 0.42, 1]) {
-      const start = directions.length / 3;
-      for (let i = 0; i < sides; i++) {
-        const angle = 2*Math.PI*i/sides;
-        vertex(site, Math.cos(angle), Math.sin(angle), t);
-        if (t === 0) continue;
-        const a = start+i, b = start+(i+1)%sides;
-        indices.push(a-sides, b-sides, a, b-sides, b, a);
-      }
-    }
-  }
+  });
 
   const geometry = new BufferGeometry();
   geometry.setAttribute("position", new BufferAttribute(new Float32Array(directions), 3));
-  geometry.setAttribute("aCell", new BufferAttribute(new Float32Array(cells), 4));
+  geometry.setAttribute("aCell", new BufferAttribute(new Float32Array(cells), 3));
   geometry.setAttribute("aSite", new BufferAttribute(new Float32Array(seeds), 3));
   geometry.setIndex(indices);
   return geometry;
@@ -202,6 +191,9 @@ function cellNuclei(count) {
 }
 
 export const CELL_COUNT = 74;
+const cellColumns = 320, cellRows = 208;
+// Maximum angular separation within a triangle of either cell mesh.
+export const CELL_TRIANGLE_SPAN = Math.hypot(2*Math.PI/cellColumns, Math.PI/cellRows) + 0.00001;
 
 export function createCellSurface() {
   const centres = cellNuclei(CELL_COUNT);
@@ -231,6 +223,6 @@ export function createCellSurface() {
   }
   update(0);
   // In the macro shot a single folded rim spans hundreds of screen pixels.
-  const createGeometry = detailed => new SphereGeometry(1, detailed ? 448 : 320, detailed ? 296 : 208);
+  const createGeometry = detailed => new SphereGeometry(1, detailed ? 448 : cellColumns, detailed ? 296 : cellRows);
   return { createGeometry, sites, update };
 }

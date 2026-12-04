@@ -1,4 +1,4 @@
-import { CELL_COUNT } from "./geometry.js";
+import { CELL_COUNT, CELL_TRIANGLE_SPAN } from "./geometry.js";
 import { sampleField } from "./surface-field.js";
 
 const surfaceHeader = /* glsl */ `
@@ -21,9 +21,6 @@ const surfaceHeader = /* glsl */ `
   in vec3 position;
   out vec3 vNormal;
   out float vCoverage;
-  out vec4 vCell;
-  out float vCollar;
-  out float vCellMorph;
   out vec3 vSurface;
   out vec3 vEyeRay;
 
@@ -34,9 +31,6 @@ const surfaceHeader = /* glsl */ `
     gl_Position = projectionMatrix * view;
     vEyeRay = view.xyz;
     vSurface = mat3(modelViewMatrix)*point;
-    vCell = vec4(0.0);
-    vCollar = 0.0;
-    vCellMorph = 0.0;
   }
 ` + sampleField;
 
@@ -56,13 +50,53 @@ const rippleField = /* glsl */ `
   }
 `;
 
-export const sphereVertex = surfaceHeader + /* glsl */ `
+// Height and tangent-plane gradient of the same needle in both shader stages.
+const needleSection = /* glsl */ `
+  vec3 needleProfile(vec2 q, vec2 spin, float seed) {
+    float radius = length(q);
+    if (radius >= 1.0) return vec3(0.0);
+    vec2 outward = q/max(radius,0.00001);
+    float r = radius;
+    vec2 gradient = outward;
+    if (radius < 0.84) {
+      mat2 turn = mat2(spin.x,spin.y,-spin.y,spin.x);
+      vec2 stretch = vec2(0.72,1.02+0.41*seed);
+      vec2 cut = (turn*q)*stretch;
+      float m = sqrt(dot(cut,cut)+0.00004);
+      vec2 u = cut/m;
+      float faces = u.x*(u.x*u.x-3.0*u.y*u.y);
+      vec2 dFaces = 3.0*vec2(u.x*u.x-u.y*u.y,-2.0*u.x*u.y);
+      dFaces = (dFaces-u*dot(u,dFaces))/m;
+      vec2 bevel = sqrt(cut*cut+0.0009);
+      float weight = 0.30+0.35*seed;
+      float facet = mix(m-0.0063,0.83*(bevel.x+bevel.y-0.06),weight);
+      vec2 dFacet = mix(u,0.83*cut/bevel,weight);
+      float faceRadius = facet*(1.0+0.10*faces);
+      vec2 faceGradient = transpose(turn)*(stretch*(dFacet*(1.0+0.10*faces)+0.10*facet*dFaces));
+      float t = clamp((radius-0.50)/0.34,0.0,1.0);
+      float blend = t*t*(3.0-2.0*t);
+      r = mix(faceRadius,radius,blend);
+      gradient = mix(faceGradient,outward,blend) + outward*((radius-faceRadius)*6.0*t*(1.0-t)/0.34);
+    }
+    // At the foot the height, slope and curvature all join the liquid skin.
+    float h = max(0.0,1.0-r);
+    float denominator = 0.036+h*(0.170+0.794*h);
+    float scale = h*h/denominator;
+    return vec3(h*scale,-gradient*scale*(0.108+h*(0.340+0.794*h))/denominator);
+  }
+`;
+
+export const sphereVertex = surfaceHeader + needleSection + /* glsl */ `
   uniform vec3 uFieldAxis;
   uniform vec4 uPointerPole;  // Bearing and reach of the cursor field, and its strength.
   uniform float uRadialField; // Persists through gaps between notes.
   uniform vec4 uBursts[2];   // Camera-space poles and their onset/release envelopes.
-  in vec4 aCell;  // Cell coordinates and height; w is axial distance on a corner tip, or -1.
+  in vec3 aCell;  // Tangent-plane coordinates and height.
   in vec3 aSite;  // Seed, foot radius, and radial reach during playback.
+  out vec2 vNeedleUV;
+  flat out vec4 vNeedle;  // Face orientation, seed and extension of this site.
+  out vec3 vSlopeX;
+  out vec3 vSlopeY;
 
   vec4 lattice(uvec4 k) {
     k ^= k >> 16u;
@@ -107,57 +141,6 @@ export const sphereVertex = surfaceHeader + /* glsl */ `
     vec2 waterSlope = vec2(fieldAt(uv+e).x-fieldAt(uv-e).x, fieldAt(uv+e.yx).x-fieldAt(uv-e.yx).x);
     float swell = 0.99 + 0.043*uLevel + 0.021*uMusic.x;
     return vec4(radius*swell + 0.13*fieldAt(uv).x, slope*swell + vec3(waterSlope*(0.13*0.92/(2.0*e.x)),0.0));
-  }
-
-  // The three gently rounded faces narrow to a lance. At the shared rim
-  // both the height and slope vanish, so reflections cross the foot smoothly.
-  float needleProfile(vec2 q, mat2 turn) {
-    float roundR = length(q);
-    vec2 cut = (turn*q)*vec2(0.72,1.02+0.41*aSite.x);
-    float m = sqrt(dot(cut,cut)+0.00004);
-    vec2 u = cut/m;
-    float threeFaces = u.x*(u.x*u.x - 3.0*u.y*u.y);
-    vec2 bevel = sqrt(cut*cut + 0.0009);
-    float facet = mix(m-0.0063,0.83*(bevel.x+bevel.y-0.06),0.30+0.35*aSite.x);
-    float r = mix(facet*(1.0+0.10*threeFaces),roundR,smoothstep(0.55,0.97,roundR));
-    float h = max(0.0,1.0-r);
-    return h*h/(0.24+0.76*h);
-  }
-
-  void cornerTip(vec3 skin, vec3 apex) {
-    vec3 base = (modelViewMatrix*vec4(skin,1.0)).xyz;
-    vec3 tip = (modelViewMatrix*vec4(apex,1.0)).xyz;
-    vec3 shaft = tip-base;
-    float side = shaft.x < 0.0 ? -1.0 : 1.0;
-    vec2 lensScale = vec2(projectionMatrix[0][0],projectionMatrix[1][1]);
-    float z = tip.z + 0.35*clamp(shaft.z,-1.0,1.0);
-    vec3 rim = vec3(-z*1.09*vec2(side,1.0)/lensScale,z);
-    vec3 toward = rim-base;
-    float progress = dot(shaft,toward)/dot(toward,toward);
-    float alignment = dot(shaft,toward)/max(0.0001,length(shaft)*length(toward));
-    vec3 jointView = mix(base,tip,0.967);
-    vec2 screen = abs(jointView.xy*lensScale/jointView.z);
-    float visibleJoint = 1.0-smoothstep(0.93,1.0,max(screen.x,screen.y));
-    float contact = visibleJoint*smoothstep(0.88,0.98,alignment)*smoothstep(0.42,0.76,progress)
-                  * (1.0-smoothstep(0.98,1.10,progress));
-    if (contact <= 0.0) {
-      gl_Position = vec4(2.0,2.0,2.0,1.0);
-      return;
-    }
-    // Overlap the last few percent of the real shaft. The return taper widens
-    // towards its offscreen root, so there is a single continuous silhouette.
-    vec3 joint = mix(skin,apex,0.967);
-    vec3 toRim = inverse(mat3(modelViewMatrix))*(rim-jointView);
-    float span = max(0.0001,length(toRim));
-    vec3 axis = toRim/span;
-    vec3 ref = abs(axis.z) < 0.9 ? vec3(0,0,1) : vec3(0,1,0);
-    vec3 tangent = normalize(cross(ref,axis));
-    vec3 radial = aCell.x*tangent + aCell.y*cross(axis,tangent);
-    float t = aCell.w;
-    float width = contact*(0.006 + t*(0.11+0.10*t));
-    vec3 point = joint + t*toRim + width*radial;
-    surface(point,radial-axis*(contact*(0.11+0.20*t)/span),1.0);
-    vCell.x = 0.68;
   }
 
   void main() {
@@ -217,7 +200,7 @@ export const sphereVertex = surfaceHeader + /* glsl */ `
     vec3 displacement = crownAxis*crown*crownWeight + handAxis*reach*nearHand;
     displacement += radialAxis*radial*(1.0-0.50*nearHand);
     float force = length(displacement);
-    vec2 q = aCell.w < 0.0 ? aCell.xy : vec2(0.0);
+    vec2 q = aCell.xy;
     float inverseLength = inversesqrt(1.0+dot(q,q));
     vec3 d = (basis*vec3(q,1.0))*inverseLength;
     vec3 dqX = (basis[0]-d*dot(d,basis[0]))*inverseLength;
@@ -229,35 +212,30 @@ export const sphereVertex = surfaceHeader + /* glsl */ `
     skin.x += 0.15*d.y*d.y*uResonance.y;
     dx.x += 0.30*d.y*dqX.y*uResonance.y;
     dy.x += 0.30*d.y*dqY.y*uResonance.y;
-    // All vertices of a resting site take the same path. It only needs the
-    // skin normal, so skip the five faceted profile evaluations there.
+    vec3 skinNormal = cross(dx,dy);
+    vNeedleUV = q/aSite.y;
+    float angle = 6.2831853*seed + 0.25*uResonance.y;
+    vNeedle = vec4(cos(angle),sin(angle),seed,force);
     if (force < 0.00001) {
-      if (aCell.w < 0.0) surface(skin,cross(dx,dy),1.0);
-      else gl_Position = vec4(2.0,2.0,2.0,1.0);
+      vSlopeX = vec3(0.0);
+      vSlopeY = vec3(0.0);
+      surface(skin,skinNormal,1.0);
       return;
     }
     vec3 axis = displacement/force;
-    float angle = 6.2831853*seed + 0.25*uResonance.y;
-    float c = cos(angle), s = sin(angle);
-    mat2 turn = mat2(c,s,-s,c);
-    vec2 localQ = q/aSite.y, e = vec2(0.0035,0.0);
-    float shaft = needleProfile(localQ,turn);
+    float shaft = needleProfile(vNeedleUV,vNeedle.xy,seed).x;
     vec3 bend = (basis[0]*(seed-0.5) + basis[1]*sin(34.0*seed+0.51*uTravel))*(0.036+0.024*uResonance.z);
     float foot = 1.0-shaft;
-    vec3 shoulder = 0.21*(site-axis);
-    vec3 offset = shaft*(axis + bend*shaft) + shoulder*(1.0-foot*foot*foot*foot);
-    vec3 point = skin + force*offset;
-    if (aCell.w >= 0.0) {
-      cornerTip(skin,point);
-      return;
-    }
-    vec2 slope = vec2(needleProfile(localQ+e,turn)-needleProfile(localQ-e,turn),
-                      needleProfile(localQ+e.yx,turn)-needleProfile(localQ-e.yx,turn))/(2.0*e.x*aSite.y);
-    vec3 lift = force*(axis + 2.0*bend*shaft + 4.0*foot*foot*foot*shoulder);
-    surface(point,cross(dx+lift*slope.x,dy+lift*slope.y),1.0);
-    float r = length(q)/aSite.y;
-    vCell.x = smoothstep(0.03, 0.36, force) * (1.0-smoothstep(0.64, 0.99, r));
-    vCollar = smoothstep(0.025,0.18,force)*smoothstep(0.19,0.55,r)*(1.0-smoothstep(0.69,0.98,r));
+    vec3 shoulder = 0.25*(site-axis);
+    vec3 offset = shaft*(axis+bend*shaft) + shoulder*(1.0-foot*foot*foot*foot);
+    surface(skin+force*offset,skinNormal,1.0);
+
+    // The cross product of the deformed tangents is linear in the two
+    // profile slopes. Carry its smooth basis and evaluate the slopes per pixel.
+    vec3 lift = force*(axis+2.0*bend*shaft+4.0*foot*foot*foot*shoulder);
+    float scale = 1.0/(aSite.y*length(normalMatrix*skinNormal));
+    vSlopeX = (normalMatrix*cross(lift,dy))*scale;
+    vSlopeY = (normalMatrix*cross(dx,lift))*scale;
   }
 `;
 
@@ -338,52 +316,93 @@ export const peakVertex = surfaceHeader + rippleField + peakProfile + /* glsl */
   }
 `;
 
-export const cellsVertex = surfaceHeader + rippleField + /* glsl */ `
-  uniform float uCellWidth;
-  uniform vec2 uHand;
-  uniform vec3 uCellDrag;  // Screen-space drag direction and pointer influence.
-  uniform vec4 uCellSites[${CELL_COUNT}]; // Direction and log mass of each well.
+const cellModel = /* glsl */ `
+  uniform vec4 uCellSites[${CELL_COUNT}];
+  uniform vec3 uCellDrag;
 
-  vec3 rotateAbout(vec3 p, vec3 axis, float c, float s) {
-    return c*p + s*cross(axis, p) + (1.0-c)*axis*dot(axis, p);
+  struct CellMoments {
+    float mass, squares, pigment;
+    vec3 first, second;
+  };
+
+  CellMoments emptyMoments() {
+    return CellMoments(0.0,0.0,0.0,vec3(0.0),vec3(0.0));
   }
 
-  // A seam is where two or more moving wells exert equal pressure. The
-  // first and second moments give both its depth and its analytic normal.
-  vec4 cellRelief(vec3 d, float pressure, float cluster, out vec2 material) {
-    float size = mix(0.245,0.50,uMacro);
-    float k = 6.8/(size*size);
-    float mass = 0.0, squares = 0.0, pigment = 0.0;
-    vec3 first = vec3(0.0), second = vec3(0.0);
-    for (int i=0; i<${CELL_COUNT}; i++) {
-      vec4 well = uCellSites[i];
-      float logWeight = k*(dot(d,well.xyz)-1.0) + well.w;
-      if (logWeight < -17.0) continue;
-      float w = exp(logWeight);
-      mass += w;
-      squares += w*w;
-      first += w*well.xyz;
-      second += w*w*well.xyz;
-      pigment += w*fract(0.618034*float(i)+0.37);
-    }
-    mass = max(0.0000001,mass);
-    float seed = pigment/mass;
-    vec3 mean = first/mass;
-    float purity = squares/(mass*mass);
-    vec3 dPurity = 2.0*k*(second/(mass*mass)-purity*mean);
-    float t = clamp((purity-0.44)/0.53,0.0,1.0);
-    float cap = t*t*(3.0-2.0*t);
-    vec3 dCap = (6.0/0.53)*t*(1.0-t)*dPurity;
+  void addWell(inout CellMoments sums, int i, vec3 delta, float logWeight) {
+    if (logWeight < -17.0) return;
+    float w = exp(logWeight);
+    sums.mass += w;
+    sums.squares += w*w;
+    sums.first += w*delta;
+    sums.second += w*w*delta;
+    sums.pigment += w*fract(0.618034*float(i)+0.37);
+  }
+
+  vec4 cellRelief(CellMoments sums, float size, float k, vec2 patchField, out vec2 material) {
+    float mass = max(0.0000001,sums.mass);
+    vec3 mean = sums.first/mass;
+    float purity = sums.squares/(mass*mass);
+    vec3 dPurity = 2.0*k*(sums.second/(mass*mass)-purity*mean);
+    float t = clamp((purity-0.39)/0.61,0.0,1.0);
+    float cap = t*t*t*(t*(6.0*t-15.0)+10.0);
+    vec3 dCap = (30.0/0.61)*t*t*(1.0-t)*(1.0-t)*dPurity;
     float q = max(0.0,-2.0*log(mass)/(k*size*size));
     vec3 dQ = q > 0.0 ? -2.0*mean/(size*size) : vec3(0.0);
     float hollow = mix(0.36,0.21,uMacro)*exp(-5.5*q);
     float shoulder = 1.0/(1.0+0.28*q);
     float profile = shoulder*(1.0-hollow);
     vec3 derivative = shoulder*(5.5*hollow-0.28*profile)*dQ;
-    float thickness = size*(0.37+0.14*uLevel+0.68*pressure)*(0.64+0.36*cluster);
-    material = vec2(mix(1.01,min(0.97,sqrt(q)),cap),seed);
-    return thickness*vec4(cap*profile, profile*dCap + cap*derivative);
+    float thickness = size*(0.37+0.14*uLevel+0.68*patchField.x)*(0.64+0.36*patchField.y);
+    float distanceToWell = sqrt(q);
+    float rounding = max(0.055-abs(distanceToWell-0.97),0.0);
+    float edge = min(distanceToWell,0.97) - rounding*rounding/(4.0*0.055);
+    material = vec2(mix(1.01,edge,cap),sums.pigment/mass);
+    return thickness*vec4(cap*profile,profile*dCap+cap*derivative);
   }
+
+  vec3 rotateAbout(vec3 p, vec3 axis, float c, float s) {
+    return c*p + s*cross(axis,p) + (1.0-c)*axis*dot(axis,p);
+  }
+
+  vec3 deformCell(vec3 d, float radius, vec3 gradient, mat3 rotation, vec3 brush, out vec3 normal) {
+    vec3 shape = vec3(1.04 + 0.045*uKick, 0.96 + 0.065*uResonance.x, 0.99 - 0.025*uResonance.x);
+    vec3 p = d*radius;
+    normal = d-(gradient-d*dot(d,gradient))/radius;
+    // Differential rotation transports neighbouring faces together. Its
+    // inverse-transpose also moves the reflected cards across the liquid.
+    vec3 axis = normalize(vec3(0.34 + 0.28*uMagnet.x, 0.91, 0.21 + 0.16*uMagnet.y));
+    float strain = 0.32*uResonance.y + 0.23*uKick + 0.26*uGrip + 0.12*uMusic.y*sin(0.47*uTravel);
+    float latitude = 2.35*dot(p, axis) + 0.23*uTravel;
+    float twist = strain*sin(latitude);
+    normal -= axis * (2.35*strain*cos(latitude)*dot(cross(axis,p), normal));
+    float c = cos(twist), s = sin(twist);
+    p = rotation*(rotateAbout(p,axis,c,s)*shape);
+    normal = rotation*(rotateAbout(normal,axis,c,s)/shape);
+    // A moving magnetic patch shears the near surface. Transport its normal
+    // with the inverse transpose of that same shear so highlights follow it.
+    vec2 delta = p.xy - brush.xy;
+    float falloff = brush.z;
+    float field = exp(-dot(delta,delta)*falloff)*uCellDrag.z;
+    float tFront = clamp((p.z+0.03)/0.48,0.0,1.0);
+    float influence = field*tFront*tFront*(3.0-2.0*tFront);
+    vec3 grad = vec3(-2.0*falloff*influence*delta, field*(6.0/0.48)*tFront*(1.0-tFront));
+    vec3 shift = vec3(0.15*uCellDrag.xy, 0.048 + 0.082*uGrip + 0.030*length(uCellDrag.xy));
+    normal -= grad * (dot(shift,normal)/max(0.35,1.0+dot(grad,shift)));
+    p += shift*influence;
+    return p;
+  }
+`;
+
+export const cellsVertex = surfaceHeader + rippleField + cellModel + /* glsl */ `
+  uniform float uCellWidth;
+  uniform vec2 uHand;
+  out vec3 vCellDirection;
+  out vec4 vCellBody;
+  out vec2 vPatch;
+  flat out vec3 vBrush;
+  flat out vec3 vCellAnchor;
+  flat out highp uvec3 vNearby;
 
   void main() {
     vec3 d = normalize(position);
@@ -419,37 +438,29 @@ export const cellsVertex = surfaceHeader + rippleField + /* glsl */ `
                      + 0.35 * pole + 0.16 * sin(crossRoll + 0.42*sin(roll)) + 0.14 * state.x;
     float cluster = smoothstep(-0.20, 0.58, patchField);
     float pressure = (0.22*uMusic.x + 0.23*uKick + 0.28*uGrip + 0.18*uCellDrag.z) * pole;
+    vCellDirection = d;
+    vCellAnchor = d;
+    vCellBody = vec4(body,gradient);
+    vBrush = vec3(underMouse,falloff);
+    vPatch = vec2(pressure,cluster);
+    float size = mix(0.245,0.50,uMacro);
+    float k = 6.8/(size*size);
+    CellMoments sums = emptyMoments();
+    vNearby = uvec3(0u);
+    for (int i=0; i<${CELL_COUNT}; i++) {
+      vec4 well = uCellSites[i];
+      float logWeight = k*(dot(d,well.xyz)-1.0) + well.w;
+      // Include every well that can reach any point of this triangle, even
+      // when the provoking vertex is just outside its support.
+      if (logWeight < -17.0-k*${CELL_TRIANGLE_SPAN}) continue;
+      vNearby[i/32] |= 1u << uint(i%32);
+      addWell(sums,i,well.xyz-d,logWeight);
+    }
     vec2 material;
-    vec4 relief = cellRelief(d,pressure,cluster,material);
-    float radius = body+relief.x;
-    gradient += relief.yzw;
-    gradient -= d*dot(d, gradient);
-    vec3 shape = vec3(1.04 + 0.045*uKick, 0.96 + 0.065*uResonance.x, 0.99 - 0.025*uResonance.x);
-    vec3 p = d*radius;
-    vec3 normal = d-gradient/radius;
-    // Differential rotation transports neighbouring faces together. Its
-    // inverse-transpose also moves the reflected cards across the liquid.
-    vec3 axis = normalize(vec3(0.34 + 0.28*uMagnet.x, 0.91, 0.21 + 0.16*uMagnet.y));
-    float strain = 0.32*uResonance.y + 0.23*uKick + 0.26*uGrip + 0.12*uMusic.y*sin(0.47*uTravel);
-    float latitude = 2.35*dot(p, axis) + 0.23*uTravel;
-    float twist = strain*sin(latitude);
-    normal -= axis * (2.35*strain*cos(latitude)*dot(cross(axis,p), normal));
-    float c = cos(twist), s = sin(twist);
-    p = rotation*(rotateAbout(p,axis,c,s)*shape);
-    normal = rotation*(rotateAbout(normal,axis,c,s)/shape);
-    // A moving magnetic patch shears the near surface. Transport its normal
-    // with the inverse transpose of that same shear so highlights follow it.
-    delta = p.xy - underMouse;
-    float field = exp(-dot(delta,delta)*falloff)*uCellDrag.z;
-    float tFront = clamp((p.z+0.03)/0.48,0.0,1.0);
-    float influence = field*tFront*tFront*(3.0-2.0*tFront);
-    vec3 grad = vec3(-2.0*falloff*influence*delta, field*(6.0/0.48)*tFront*(1.0-tFront));
-    vec3 shift = vec3(0.15*uCellDrag.xy, 0.048 + 0.082*uGrip + 0.030*length(uCellDrag.xy));
-    normal -= grad * (dot(shift,normal)/max(0.35,1.0+dot(grad,shift)));
-    p += shift*influence;
-    surface(transpose(rotation)*p*uCellWidth, transpose(rotation)*normal, 1.0);
-    vCell = vec4(material,view.z,cluster);
-    vCellMorph = uMacro;
+    vec4 relief = cellRelief(sums,size,k,vPatch,material);
+    vec3 normal;
+    vec3 p = deformCell(d,body+relief.x,gradient+relief.yzw,rotation,vBrush,normal);
+    surface(transpose(rotation)*p*uCellWidth,transpose(rotation)*normal,1.0);
   }
 `;
 
@@ -494,39 +505,27 @@ const studioLight = filmEncoding + /* glsl */ `
   }
 `;
 
-export const liquidFragment = /* glsl */ `
+export const cellsFragment = /* glsl */ `
   precision highp float;
-  uniform float uCloseup;
-  in vec3 vNormal;
-  in vec4 vCell;
-  in float vCollar;
-  in float vCellMorph;
-  in vec3 vSurface;
-  in vec3 vEyeRay;
+  precision highp int;
+  uniform mat3 normalMatrix;
+  uniform vec2 uMagnet;
+  uniform vec3 uMusic, uResonance;
+  uniform float uLevel, uMacro, uKick, uGrip, uTravel;
+  in vec3 vCellDirection;
+  in vec4 vCellBody;
+  in vec2 vPatch;
+  flat in vec3 vBrush;
+  flat in vec3 vCellAnchor;
+  flat in highp uvec3 vNearby;
   out vec4 outColor;
-` + studioLight + /* glsl */ `
-
-  // Intersect the reflected ray with a finite diffuser. Its white core and
-  // its softer surround leave a long blade at different points as it turns.
-  vec2 reflectedCard(vec3 ray, vec3 centre, vec2 size) {
-    vec3 axis = normalize(centre);
-    vec3 right = normalize(cross(vec3(0.0,1.0,0.0),axis));
-    float toward = dot(ray,axis);
-    float travel = dot(centre-vSurface,axis)/max(toward,0.01);
-    vec3 hit = vSurface + ray*max(travel,0.0) - centre;
-    vec2 uv = vec2(dot(hit,right),dot(hit,cross(axis,right)))/size;
-    vec2 inner = uv*vec2(2.7,1.2);
-    return smoothstep(0.01,0.22,toward)*smoothstep(0.0,0.21,travel)
-         * vec2(filteredCard(uv),filteredCard(inner));
-  }
-
-  float cellRadiance(vec3 n, vec3 ray) {
-    float r = vCell.x;
-    float seed = vCell.y;
-    float face = smoothstep(-0.08, 0.76, vCell.z);
-    float macro = vCellMorph;
-    float side = smoothstep(-0.85, 0.62, ray.y - 0.45*ray.x);
-    float tint = 0.11 + 0.89*smoothstep(0.16,0.85,seed);
+` + cellModel + studioLight + /* glsl */ `
+  float cellRadiance(vec3 n, vec3 ray, vec2 material, float face, float cluster) {
+    float r = material.x;
+    float seed = material.y;
+    float macro = uMacro;
+    float side = smoothstep(-0.85,0.62,ray.y-0.45*ray.x);
+    float tint = 0.11+0.89*smoothstep(0.16,0.85,seed);
 
     // Broad studio diffusion catches the shoulders of a face. Its centre
     // reflects the black opening in the lighting rig, and the seam stays wet.
@@ -534,12 +533,12 @@ export const liquidFragment = /* glsl */ `
     float shoulder = exp(-band*band) * smoothstep(0.16, 0.60, r) * (1.0 - smoothstep(0.76, 1.02, r));
     float scrim = softbox(ray, normalize(vec3(-0.41, 0.55, 0.73)), vec2(0.71, 0.35));
     float grey = shoulder * tint * (0.20 + 0.80*face) * (0.40 + 0.60*side);
-    float diffusion = grey*(0.38+0.12*scrim)*(0.065+0.935*vCell.w);
+    float diffusion = grey*(0.38+0.12*scrim)*(0.065+0.935*cluster);
     float light = diffusion / (1.0 + 1.25*diffusion);
-    light += 0.095*shoulder*tint*face*vCell.w*stripCore(scrim);
+    light += 0.095*shoulder*tint*face*cluster*stripCore(scrim);
     // A smaller white card catches a few of the curved faces as the mass rolls.
     float card = softbox(ray, normalize(vec3(-0.34,0.32,0.88)), vec2(0.49,0.33));
-    float litWall = shoulder*face*smoothstep(0.49,0.90,seed)*(0.16+0.84*vCell.w);
+    float litWall = shoulder*face*smoothstep(0.49,0.90,seed)*(0.16+0.84*cluster);
     light += litWall*(0.12*card + 0.19*stripCore(card));
     // On the coarse shell a black flag occupies the centre of the reflected
     // studio. The broad rectangular source grazes the rounded outside walls.
@@ -580,14 +579,77 @@ export const liquidFragment = /* glsl */ `
   }
 
   void main() {
-    vec3 n = normalize(vNormal);
-    vec3 incident = uCloseup > 0.5 ? vec3(0.0,0.0,-1.0) : normalize(vEyeRay);
-    vec3 ray = reflect(incident,n);
-    if (uCloseup > 0.5) {
-      outColor = vec4(exposeFilm(cellRadiance(n, ray)), 1.0);
-      return;
+    vec3 d = normalize(vCellDirection);
+    float size = mix(0.245,0.50,uMacro);
+    float k = 6.8/(size*size);
+    CellMoments sums = emptyMoments();
+    uvec3 nearby = vNearby;
+    // At grazing angles the neighbouring pixels used for light derivatives
+    // can extrapolate beyond the triangle. Evaluate their full field there.
+    vec3 offset = d-vCellAnchor;
+    if (dot(offset,offset) > ${CELL_TRIANGLE_SPAN**2}) {
+      nearby = uvec3(0xffffffffu,0xffffffffu,(1u << ${CELL_COUNT-64}u)-1u);
     }
-    float blade = vCell.x;
+    for (int group=0; group<3; group++) {
+      uint bits = nearby[group];
+      while (bits != 0u) {
+        uint lowest = bits & (0u-bits);
+        int i = group*32 + int(log2(float(lowest))+0.5);
+        vec4 well = uCellSites[i];
+        addWell(sums,i,well.xyz-d,k*(dot(d,well.xyz)-1.0)+well.w);
+        bits ^= lowest;
+      }
+    }
+    vec2 material;
+    vec4 relief = cellRelief(sums,size,k,vPatch,material);
+    mat3 rotation = mat3(normalize(normalMatrix[0]),normalize(normalMatrix[1]),normalize(normalMatrix[2]));
+    vec3 normal;
+    deformCell(d,vCellBody.x+relief.x,vCellBody.yzw+relief.yzw,rotation,vBrush,normal);
+    vec3 n = normalize(normal);
+    float face = smoothstep(-0.08,0.76,(rotation*d).z);
+    float light = cellRadiance(n,reflect(vec3(0.0,0.0,-1.0),n),material,face,vPatch.y);
+    outColor = vec4(exposeFilm(light),1.0);
+  }
+`;
+
+export const liquidFragment = /* glsl */ `
+  precision highp float;
+  in vec3 vNormal;
+  in vec3 vSurface;
+  in vec3 vEyeRay;
+  in vec2 vNeedleUV;
+  flat in vec4 vNeedle;
+  in vec3 vSlopeX;
+  in vec3 vSlopeY;
+  out vec4 outColor;
+` + studioLight + needleSection + /* glsl */ `
+
+  // Intersect the reflected ray with a finite diffuser. Its white core and
+  // its softer surround leave a long blade at different points as it turns.
+  vec2 reflectedCard(vec3 ray, vec3 centre, vec2 size) {
+    vec3 axis = normalize(centre);
+    vec3 right = normalize(cross(vec3(0.0,1.0,0.0),axis));
+    float toward = dot(ray,axis);
+    float travel = dot(centre-vSurface,axis)/max(toward,0.01);
+    vec3 hit = vSurface + ray*max(travel,0.0) - centre;
+    vec2 uv = vec2(dot(hit,right),dot(hit,cross(axis,right)))/size;
+    vec2 inner = uv*vec2(2.7,1.2);
+    return smoothstep(0.01,0.22,toward)*smoothstep(0.0,0.21,travel)
+         * vec2(filteredCard(uv),filteredCard(inner));
+  }
+
+  void main() {
+    vec3 normal = vNormal;
+    float force = vNeedle.w;
+    float r = length(vNeedleUV);
+    if (force >= 0.00001 && r < 1.0) {
+      vec2 slope = needleProfile(vNeedleUV,vNeedle.xy,vNeedle.z).yz;
+      normal += slope.x*vSlopeX + slope.y*vSlopeY;
+    }
+    vec3 n = normalize(normal);
+    vec3 ray = reflect(normalize(vEyeRay),n);
+    float blade = smoothstep(0.03,0.36,force)*(1.0-smoothstep(0.64,0.99,r));
+    float collar = smoothstep(0.025,0.18,force)*smoothstep(0.19,0.55,r)*(1.0-smoothstep(0.69,0.98,r));
     float fresnel = 0.085 + 0.82*pow(1.0-clamp(n.z, 0.0, 1.0), 4.1);
     vec3 top = normalize(vec3(-0.28, 0.81, -0.51));
     float ceiling = softbox(ray, top, vec2(1.25, 0.65));
@@ -602,11 +664,11 @@ export const liquidFragment = /* glsl */ `
     float needleLight = (0.005+0.62*blade)*(0.13*key.x + 3.0*stripCore(key.y)
                        + 0.09*strip.x + 1.78*stripCore(strip.y));
     float collarCard = softbox(ray, normalize(vec3(-0.37,0.56,0.74)), vec2(0.73,0.27));
-    float collarLight = vCollar*(0.42*collarCard + 3.20*stripCore(collarCard));
+    float collarLight = collar*(0.42*collarCard + 3.20*stripCore(collarCard));
     float frontFill = smoothstep(0.26,1.28,vSurface.z);
-    needleLight += frontFill*min(1.0,blade+0.85*vCollar)*(0.43*overhead.x+3.8*stripCore(overhead.x));
+    needleLight += frontFill*min(1.0,blade+0.85*collar)*(0.43*overhead.x+3.8*stripCore(overhead.x));
     float frontPanel = softbox(ray,normalize(vec3(-0.16,0.27,0.95)),vec2(0.84,0.29));
-    needleLight += frontFill*(blade+0.44*vCollar)*frontPanel*frontPanel*(0.27+2.35*frontPanel*frontPanel);
+    needleLight += frontFill*(blade+0.44*collar)*frontPanel*frontPanel*(0.27+2.35*frontPanel*frontPanel);
     float floorBounce = 0.016*softbox(ray,normalize(vec3(-0.12,-0.70,-0.71)),vec2(1.18,0.30));
     float ink = 0.0011 + topLight + needleLight + collarLight + floorBounce + (0.027+0.014*blade)*shoulder;
     outColor = vec4(exposeFilm(ink), 1.0);

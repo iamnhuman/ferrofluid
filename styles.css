@@ -103,9 +103,14 @@ button {
   color: #d0d0cf;
 }
 
-.mode input:checked + span {
+.mode input:checked + span, .quality[aria-pressed="true"], .track-play:not([data-paused]) {
+  --hover-fill: #fff;
+  --hover-ink: #171717;
   background: #e3e3df;
   color: #171717;
+}
+
+.mode input:checked + span {
   font-weight: 600;
 }
 
@@ -116,12 +121,18 @@ button {
 .quality {
   min-width: var(--control-size);
   font-weight: 600;
+  gap: 0.33rem;
 }
 
-.quality[aria-pressed="true"] {
-  background: #e3e3df;
-  color: #171717;
+.quality-state {
+  display: inline-grid;
+  font-size: 0.74rem;
+  font-weight: 500;
+  text-align: start;
 }
+
+.quality-state > span { grid-area: 1 / 1; }
+.quality[aria-pressed="false"] .hd-on, .quality[aria-pressed="true"] .hd-off { visibility: hidden; }
 
 .track-dial {
   position: relative;
@@ -190,8 +201,12 @@ button {
   height: 0.53rem;
   background: var(--seek-accent);
 }
-.track-ring[data-preview]::before, .track-ring[data-dragging]::before,
-#track-position:focus-visible + .track-ring::before {
+.track-ring[data-preview]::before {
+  background: conic-gradient(#fafaf6 min(var(--turn), var(--preview-turn)),
+    var(--seek-accent) 0 max(var(--turn), var(--preview-turn)), transparent 0);
+}
+.track-ring[data-dragging]::before,
+#track-position:focus-visible + .track-ring:not([data-preview])::before {
   background: conic-gradient(var(--seek-accent) var(--turn), transparent 0);
 }
 .track-ring[data-preview]::after, .track-ring[data-dragging]::after {
@@ -226,12 +241,14 @@ button {
 .mode input:enabled:focus-visible + span,
 .control:enabled:is(:hover, :focus-visible, :active),
 .track-play:enabled:is(:hover, :focus-visible, :active) {
-  background: var(--control-accent);
-  color: #171717;
+  background: var(--hover-fill, #373738);
+  color: var(--hover-ink, #fff);
+  box-shadow: inset 0 0 0 1px #ffffff9c;
 }
 
-.track-play:enabled:is(:hover, :focus-visible, :active) {
-  box-shadow: 0 0 0 2px var(--control-accent);
+.control:not([aria-pressed]) {
+  --hover-fill: var(--control-accent);
+  --hover-ink: #171717;
 }
 
 @media (pointer: coarse) {

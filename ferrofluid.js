@@ -20,7 +20,7 @@ import {
 } from "./vendor/three.module.min.js";
 import { createCellSurface, sphereMesh } from "./geometry.js";
 import { createSurfaceField } from "./surface-field.js";
-import { apertureFragment, aperturePairs, apertureRowsFragment, cellsVertex, defocusFragment, lensFragment, liquidFragment, peakVertex, sphereVertex, studioFragment, studioVertex, waterFragment } from "./shaders.js";
+import { apertureFragment, aperturePairs, apertureRowsFragment, cellsFragment, cellsVertex, defocusFragment, lensFragment, liquidFragment, peakVertex, sphereVertex, studioFragment, studioVertex, waterFragment } from "./shaders.js";
 
 // Low and high registers are interleaved across the pool. Each meniscus has
 // its own mechanical response and sensitivity to the attack of a note.
@@ -181,7 +181,7 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
       glslVersion: GLSL3,
       vertexShader,
       fragmentShader,
-      uniforms: { ...shared, uCloseup: { value: 0 }, ...uniforms },
+      uniforms: { ...shared, ...uniforms },
     }));
     mesh.frustumCulled = false;
     return mesh;
@@ -207,12 +207,11 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
   const cells = liquid(undefined, cellsVertex, {
     uCellSites: { value: cellSurface.sites },
     uCellWidth: cellWidth,
-    uCloseup: { value: 1 },
     uMacro: macroShot,
     uKick: cellKick,
     uHand: { value: hand },
     uCellDrag: { value: cellDrag },
-  });
+  }, cellsFragment);
   cells.scale.setScalar(1.12);
   cells.rotation.set(-0.27,0.42,-0.22);
   cells.position.y = 0.13;

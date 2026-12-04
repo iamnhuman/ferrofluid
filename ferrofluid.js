@@ -5,7 +5,9 @@ import {
   LinearMipmapLinearFilter,
   Mesh,
   OrthographicCamera,
+  PerspectiveCamera,
   PlaneGeometry,
+  Quaternion,
   RawShaderMaterial,
   Scene,
   Vector2,
@@ -35,6 +37,9 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
   const scene = new Scene();
   const camera = new OrthographicCamera(-3, 3, 2.66, -2.66, 0.1, 55);
   camera.position.z = 17;
+  const dropCamera = new PerspectiveCamera(32, 1, 0.5, 40);
+  dropCamera.position.z = 9.6;
+  const clip = new Vector3();
   const film = new WebGLRenderTarget(1, 1, {
     depthTexture: new DepthTexture(1, 1),
     samples: Math.min(renderer.capabilities.maxSamples, 4),
@@ -53,7 +58,7 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
   const layered = { value: true };
   const optics = {
     uPicture: { value: film.texture }, uDepth: { value: film.depthTexture }, uPixel: { value: pixel },
-    uFocus: focus, uAperture: aperture, uSoftenSilhouette: softenSilhouette,
+    uFocus: focus, uAperture: aperture, uSoftenSilhouette: softenSilhouette, uClip: { value: clip },
   };
   const screen = new PlaneGeometry(2, 2);
   function screenPass(fragmentShader, uniforms) {
@@ -84,7 +89,11 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
   const axis = new Vector3();
   const crownField = new Vector3(0,1,0);
   const sphereHand = new Vector2();
-  const surfaceTarget = new Vector3();
+  const sphereHandVelocity = new Vector2();
+  const handDirection = new Vector3();
+  const crownDirection = new Vector3();
+  const turn = new Quaternion();
+  const needleBursts = new Float32Array(8);
   const pointerPole = new Vector4(0,1,1,0);
   const radialField = { value: 0 };
   const crest = new Vector2();
@@ -143,12 +152,14 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
 
   const sphere = liquid(sphereMesh(), sphereVertex, {
     uFieldAxis: { value: crownField }, uPointerPole: { value: pointerPole }, uRadialField: radialField,
+    uBursts: { value: needleBursts },
   });
+  const freeAngles = sphere.rotation.clone();
   const tipProfile = [[0,0], [0.017,0.043], [0.051,0.14], [0.104,0.32], [0.151,0.56], [0.196,1]];
   const tipGeometry = new LatheGeometry(tipProfile.map(([r,y]) => new Vector2(r,y)), 14);
   const leftTip = liquid(tipGeometry, edgeVertex, {});
   const rightTip = new Mesh(tipGeometry, leftTip.material);
-  const peak = liquid(new PlaneGeometry(2, 2, 256, 176), peakVertex, {
+  const peak = liquid(new PlaneGeometry(2, 2, 384, 240), peakVertex, {
     uPeakWidth: peakWidth,
     uCrest: { value: crest },
     uPoles: { value: poles },
@@ -199,6 +210,9 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
   let bearing = -0.94;
   let facing = 0.42;
   let azimuth = 1.27;
+  let burstStart = -Infinity;
+  let burstSlot = 0;
+  let burstBearing = 0.76;
   let fieldTail = 0;
   let cellSpin = 0;
   let cellPhase = 0;
@@ -213,8 +227,38 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     resonance[component] += dt * speed;
   }
 
+  function followPoint(point,target,speed,frequency,drag,dt) {
+    followStep.subVectors(target,point).multiplyScalar(dt*frequency*frequency);
+    speed.add(followStep).multiplyScalar(1/(1+dt*frequency*(drag+dt*frequency)));
+    point.addScaledVector(speed,dt);
+  }
+
   function requestFrame() {
     if (!frame && contextAvailable) frame = requestAnimationFrame(render);
+  }
+
+  function updateNeedleBursts(time, audible, attack) {
+    const elapsed = time - burstStart;
+    // Let a cluster open before the next onset hands the pressure to another side.
+    if (audible && elapsed > 0.39 && (attack || elapsed > 1.28-0.32*music.y)) {
+      burstSlot = 4 - burstSlot;
+      burstBearing = (burstBearing + 2.40 + 0.46*(music.y-music.x)) % (Math.PI*2);
+      const z = 0.18 + 0.34*Math.sin(2*burstBearing + 0.90*music.z);
+      const rim = Math.sqrt(1-z*z);
+      needleBursts.set([rim*Math.cos(burstBearing), rim*Math.sin(burstBearing), z, 0], burstSlot);
+      burstStart = time;
+    }
+    if (Number.isFinite(burstStart)) {
+      const t = Math.min(1, (time-burstStart)/0.34);
+      const rise = t*t*(3-2*t);
+      const previous = 4-burstSlot;
+      needleBursts[burstSlot+3] = rise;
+      needleBursts[previous+3] = Math.hypot(needleBursts[previous],needleBursts[previous+1]) > 0 ? 1-rise : 0;
+      if (!audible && radialField.value === 0) {
+        needleBursts.fill(0);
+        burstStart = -Infinity;
+      }
+    }
   }
 
   function waveAtMagnet(time, strength, pole = 3) {
@@ -288,12 +332,16 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     const drift = Math.sin(0.79*turn);
     const leftPass = 0.62*Math.cos(turn-0.42) + 0.38*Math.cos(0.53*phase + 0.34*magnet.y);
     const rightPass = 0.71*Math.cos(turn+0.58) + 0.29*Math.cos(0.52*phase + 0.38*magnet.x);
-    const leftDepth = shortSide*(0.18*leftPass - 0.083 + 0.025*resonance.x);
-    const rightDepth = shortSide*(0.15*rightPass - 0.064 + 0.025*resonance.z);
+    const upperPole = pointerPole.w*crownDirection.y;
+    const leftDepth = shortSide*(0.18*leftPass - 0.083 + 0.065*upperPole + 0.025*resonance.x);
+    const rightDepth = shortSide*(0.15*rightPass - 0.064 + 0.052*upperPole + 0.025*resonance.z);
     // Their roots stay outside the crop. Both tips are real surfaces, one
     // behind the focus plane and the other close to it.
-    leftTip.position.set(-halfWidth+shortSide*(0.065+0.036*drift), camera.top-Math.min(camera.top*0.15,leftDepth), -0.10);
-    rightTip.position.set(halfWidth-shortSide*(0.048+0.032*Math.sin(turn+0.68)), camera.top-Math.min(camera.top*0.11,rightDepth), 0.97);
+    const farPlane = 1+0.10/dropCamera.position.z, nearPlane = 1-0.97/dropCamera.position.z;
+    leftTip.position.set(farPlane*(-halfWidth+shortSide*(0.065+0.036*drift)),
+      farPlane*(camera.top-Math.min(camera.top*0.15,leftDepth)), -0.10);
+    rightTip.position.set(nearPlane*(halfWidth-shortSide*(0.048+0.032*Math.sin(turn+0.68))),
+      nearPlane*(camera.top-Math.min(camera.top*0.11,rightDepth)), 0.97);
     leftTip.rotation.set(-0.14,0.31,0.58+0.26*drift+0.09*resonance.y);
     rightTip.rotation.set(0.28,-0.42,-0.73+0.22*Math.sin(turn-1.1));
     leftTip.scale.set(shortSide*0.53,shortSide*0.64,shortSide*0.45);
@@ -305,10 +353,7 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     hand.lerp(target, 1-Math.exp(-dt*29));
     // The patch under the mouse arrives first. The bulk follows with the
     // damped response of a mass pulled through a viscous liquid.
-    const omega = 15;
-    followStep.subVectors(hand,cellFollow).multiplyScalar(dt*omega*omega);
-    followVelocity.add(followStep).multiplyScalar(1/(1+dt*(1.52*omega+dt*omega*omega)));
-    cellFollow.addScaledVector(followVelocity,dt);
+    followPoint(cellFollow,hand,followVelocity,15,1.52,dt);
     const amount = Number(usingPointer);
     cellDrag.z += (amount-cellDrag.z)*(1-Math.exp(-dt*(usingPointer ? 13 : 5)));
     const speed = followVelocity.length();
@@ -407,8 +452,9 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
       radialField.value += (load-radialField.value)*(1-Math.exp(-dt*responseRate));
       if (load === 0 && radialField.value < 0.0005) radialField.value = 0;
       const sound = radialField.value;
-      const framedScale = Math.min(1,0.90*Math.min(camera.top,halfWidth)/2.85);
-      const size = sphere.scale.x + (1+sound*(framedScale-1)-sphere.scale.x)*(1-Math.exp(-dt*6));
+      updateNeedleBursts(time, audioActive && energy > 0.026, hit > 0.14 || midRise > 0.12 || highRise > 0.14);
+      const framedScale = Math.min(1,Math.max(0.74,0.94*Math.min(camera.top,halfWidth)/2.35));
+      const size = sphere.scale.x + (1.055+sound*(framedScale-1.055)-sphere.scale.x)*(1-Math.exp(-dt*6));
       sphere.scale.setScalar(size);
       const fieldX = usingPointer ? (halfWidth*magnet.x-sphere.position.x)/(1.45*size) : magnet.x;
       const fieldY = usingPointer ? (camera.top*magnet.y-sphere.position.y)/(1.45*size) : magnet.y;
@@ -419,36 +465,53 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
         const turn = Math.atan2(fieldY,fieldX)-azimuth;
         azimuth += Math.atan2(Math.sin(turn),Math.cos(turn))*(1-Math.exp(-dt*(4+6*lean)));
       }
-      const aim = usingPointer ? 0.73-0.52*lean : 0.44 + drive*(0.30*Math.cos(0.7*bearing+0.28*phase)-0.17);
+      const aim = 0.44 + drive*(0.30*Math.cos(0.7*bearing+0.28*phase)-0.17);
       facing += (aim-facing)*(1-Math.exp(-dt*4.8));
       const spread = 0.84 + 0.29*lean;
       axis.set(spread*Math.cos(azimuth)+0.11*resonance.y, spread*Math.sin(azimuth)+0.09*resonance.x, facing).normalize();
       const heading = Math.atan2(axis.y,axis.x)-Math.PI/2;
-      sphere.rotation.set(Math.asin(axis.z),0.15*Math.sin(phase*0.39)+0.15*resonance.y,heading,"ZXY");
       crownField.set(0.09*resonance.y+0.055*drive*Math.sin(phase*0.56),1,
         0.08*resonance.x-0.10*kick.value).normalize();
       const pan = Math.min(1, Math.max(0.24, (halfWidth-1.15)/1.20));
-      const targetX = usingPointer ? halfWidth*(0.033+0.065*magnet.x) + 0.045*resonance.y
+      const targetX = usingPointer ? 0.15*magnet.x + 0.045*resonance.y
         : pan*(-0.22*magnet.x+0.35*drive*sway+0.16*resonance.y);
       const targetY = usingPointer ? -0.09+0.13*magnet.y+0.055*resonance.x
         : -0.25-0.11*magnet.y+0.18*resonance.x+0.13*kick.value;
       const follow = 1-Math.exp(-dt*9.0);
       sphere.position.x += (targetX*(1-0.66*sound)-sphere.position.x)*follow;
       sphere.position.y += (targetY*(1-0.72*sound)-sphere.position.y)*follow;
-      // Orthographic cursor ray hits the front of the drop, or its tangent
-      // plane outside the silhouette. The shader attracts each tip from its root.
-      sphereHand.lerp(pointer,1-Math.exp(-dt*25));
-      const px = halfWidth*sphereHand.x, py = camera.top*sphereHand.y;
-      const dx = px-sphere.position.x, dy = py-sphere.position.y;
-      const z = 0.35*size + Math.sqrt(Math.max(0,(1.24*size)**2-dx*dx-dy*dy));
-      sphere.worldToLocal(surfaceTarget.set(px,py,z));
+      followPoint(sphereHand,pointer,sphereHandVelocity,14,1.74,dt);
+      // The reference views the magnet obliquely. Its frontal bearing falls
+      // left of the drop's centre, leaving blade profiles visible across its face.
+      const trackballRadius = 0.80*size;
+      const offAxis = 0.85*size*(1-0.72*sphereHand.x**4);
+      const hx = (halfWidth*sphereHand.x-sphere.position.x+offAxis)/trackballRadius;
+      const hy = (camera.top*sphereHand.y-sphere.position.y)/trackballRadius;
+      const r = Math.hypot(hx,hy);
+      // A virtual trackball continues onto a tangent hyperbola beyond the rim.
+      // Transport the existing orientation so a sweep across the face tips the
+      // crown through depth and keeps each blade rooted in the same material.
+      const z = r < Math.SQRT1_2 ? Math.sqrt(1-r*r) : 0.5/r;
+      handDirection.set(hx,hy,z).normalize();
+      if (usingPointer) {
+        crownDirection.copy(crownField).applyQuaternion(sphere.quaternion);
+        turn.setFromUnitVectors(crownDirection,handDirection).multiply(sphere.quaternion);
+        sphere.quaternion.slerp(turn,1-Math.exp(-dt*8.4));
+      } else {
+        freeAngles.set(Math.asin(axis.z),0.15*Math.sin(phase*0.39)+0.15*resonance.y,heading,"ZXY");
+        sphere.quaternion.slerp(turn.setFromEuler(freeAngles),1-Math.exp(-dt*7.2));
+      }
+      crownDirection.copy(crownField).applyQuaternion(sphere.quaternion);
+      handDirection.lerp(crownDirection,0.54).normalize();
+      handDirection.applyQuaternion(turn.copy(sphere.quaternion).invert());
+      handDirection.multiplyScalar(1.15+Math.min(2.30,0.68*r));
       const weight = pointerPole.w + (Number(usingPointer)-pointerPole.w)*(1-Math.exp(-dt*(usingPointer ? 18 : 6)));
-      pointerPole.set(surfaceTarget.x,surfaceTarget.y,surfaceTarget.z,weight);
+      pointerPole.set(handDirection.x,handDirection.y,handDirection.z,weight);
       updateEdgeTips(phase);
       const rack = drive*(0.30*Math.sin(0.72*phase) + 0.17*resonance.y + 0.16*kick.value);
-      const focalDepth = size*((1-sound)*(0.85+0.37*axis.z)+sound*0.27+0.49*rack);
-      focus.value += (focalDepth-focus.value)*(1-Math.exp(-dt*4.3));
-      aperture.value = 0.86-0.34*sound;
+      const focalDepth = size*((1-sound)*(0.50+0.96*crownDirection.z)+sound*0.53+0.34*rack);
+      focus.value += (focalDepth-focus.value)*(1-Math.exp(-dt*5.0));
+      aperture.value = 0.68-0.11*sound;
     } else if (mode === "peak") {
       crest.set(magnet.x * Math.min(halfWidth * (usingPointer ? 0.17 : 0.13), 1.4), magnet.y * 0.56);
       const excitation = Math.max(audioActive ? drive : 0, pressed ? shared.uGrip.value*0.78 : 0);
@@ -492,7 +555,7 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
       focus.value = mode === "cells" ? cellWidth.value*cells.scale.x*0.94 : 0.62;
     }
     renderer.setRenderTarget(film);
-    renderer.render(scene, camera);
+    renderer.render(scene, sphere.visible ? dropCamera : camera);
     if (layered.value) {
       renderer.setRenderTarget(layers);
       renderer.render(separateFocus,camera);
@@ -520,10 +583,13 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     camera.top = halfHeight;
     camera.bottom = -halfHeight;
     camera.updateProjectionMatrix();
+    dropCamera.aspect = aspect;
+    dropCamera.fov = Math.atan(halfHeight/dropCamera.position.z)*360/Math.PI;
+    dropCamera.updateProjectionMatrix();
     peakWidth.value = Math.max(12, halfWidth + 5.0);
     cellWidth.value = Math.max(1.65, Math.min(2.48, halfWidth * 0.78));
 
-    const pixelRatio = Math.min(window.devicePixelRatio || 1, 1.8, Math.sqrt(2_450_000 / (width * height)));
+    const pixelRatio = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(4_800_000 / (width * height)));
     renderer.setPixelRatio(pixelRatio);
     renderer.setSize(width, height, false);
     renderer.getDrawingBufferSize(drawingSize);
@@ -542,8 +608,10 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     cells.visible = mode === "cells";
     studio.value = cells.visible ? 0 : 1;
     layered.value = !peak.visible;
-    aperture.value = cells.visible ? 0.96 : mode === "sphere" ? 0.86 : 0.24;
+    aperture.value = cells.visible ? 0.96 : mode === "sphere" ? 0.68 : 0.24;
     softenSilhouette.value = sphere.visible;
+    const activeCamera = sphere.visible ? dropCamera : camera;
+    clip.set(activeCamera.position.z,activeCamera.near,activeCamera.far);
     cellDrag.set(0,0,0);
     followVelocity.set(0,0);
     ripples.fill(0);
@@ -555,8 +623,12 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
       azimuth = 1.27; facing = 0.42; focus.value = 1.0;
       pointerPole.w = 0;
       radialField.value = 0;
+      burstStart = -Infinity;
+      needleBursts.fill(0);
+      sphere.rotation.set(0.36,0,azimuth-Math.PI/2,"ZXY");
       sphereHand.copy(pointer);
-      sphere.scale.setScalar(1);
+      sphereHandVelocity.set(0,0);
+      sphere.scale.setScalar(1.055);
       sphere.position.set(0,-0.32,0);
     }
     if (peak.visible) {
@@ -595,7 +667,10 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     move(x, y) {
       if (mode === "cells" && usingPointer) cellScrub += 1.95*(x-pointer.x)+0.30*(y-pointer.y);
       pointer.set(x, y);
-      if (!usingPointer) sphereHand.copy(pointer);
+      if (!usingPointer) {
+        sphereHand.copy(pointer);
+        sphereHandVelocity.set(0,0);
+      }
       usingPointer = true;
       fieldTail = 2.4;
       requestFrame();

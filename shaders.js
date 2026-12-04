@@ -24,11 +24,14 @@ const surfaceHeader = /* glsl */ `
   out float vCollar;
   out float vCellMorph;
   out vec3 vSurface;
+  out vec3 vEyeRay;
 
   void surface(vec3 point, vec3 normal, float coverage) {
     vNormal = normalize(normalMatrix * normal);
     vCoverage = coverage;
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(point, 1.0);
+    vec4 view = modelViewMatrix * vec4(point, 1.0);
+    gl_Position = projectionMatrix * view;
+    vEyeRay = view.xyz;
     vSurface = mat3(modelViewMatrix)*point;
     vCell = vec4(0.0);
     vCollar = 0.0;
@@ -54,8 +57,9 @@ const rippleField = /* glsl */ `
 
 export const sphereVertex = surfaceHeader + /* glsl */ `
   uniform vec3 uFieldAxis;
-  uniform vec4 uPointerPole;  // Object-space cursor target and strength.
+  uniform vec4 uPointerPole;  // Bearing and reach of the cursor field, and its strength.
   uniform float uRadialField; // Persists through gaps between notes.
+  uniform vec4 uBursts[2];   // Camera-space poles and their onset/release envelopes.
   in vec3 aCell;
   in vec3 aSite;  // Seed, foot radius, and radial reach during playback.
 
@@ -138,8 +142,8 @@ export const sphereVertex = surfaceHeader + /* glsl */ `
     float flutter = 1.0 + (0.08 + 0.24*uResonance.z)*sin(uTravel*1.75 + seed*29.0 + alignment*4.7);
     float crown = height*activation*tension*flutter * clamp(0.92 + 0.22*uResonance.x + 0.88*local.y, 0.70, 1.34);
 
-    // Each register excites both ends of a magnetic axis. Their pressure
-    // waves travel with different speeds and keep acting underneath the hand.
+    // Timbre changes the stroke within each patch. Only the two consecutive
+    // note envelopes can open needles, even when the whole spectrum is loud.
     vec3 latitudes = vec3(dot(site,vec3(0.89,0.34,-0.30)), dot(site,vec3(-0.21,0.93,0.30)),
                           dot(site,vec3(0.34,-0.24,0.91)));
     vec3 lobes = smoothstep(vec3(0.20),vec3(0.91),abs(latitudes));
@@ -148,28 +152,32 @@ export const sphereVertex = surfaceHeader + /* glsl */ `
     vec3 bands = vec3(uMusic.x+0.84*uKick, 1.34*uMusic.y, 1.65*uMusic.z+0.48*max(0.0,uResonance.z));
     vec3 weights = 0.16+lobes*lobes;
     float bandPressure = dot(bands*pulses,weights)/dot(weights,vec3(1.0));
-    // The whole perimeter responds to acoustic pressure. Opposing lobes add
-    // different strokes on top of that common outward impulse.
-    float stroke = sound*(0.68+0.40*uLevel+0.69*bandPressure+0.46*uKick
-                          +0.22*clamp(uResonance.x,-0.5,1.0));
+    vec3 viewSite = normalize(normalMatrix*site);
+    float localPressure = 0.0;
+    for (int i=0; i<2; i++) {
+      float front = dot(viewSite,uBursts[i].xyz);
+      float pressure = uBursts[i].w;
+      localPressure += pressure*smoothstep(0.69-0.28*pressure+0.10*(seed-0.5),0.95,front);
+    }
+    float stroke = sound*localPressure*(1.08+0.40*uLevel+0.82*bandPressure+0.58*uKick
+                                +0.23*clamp(uResonance.x,-0.5,1.0));
     float radial = aSite.z*stroke;
     vec3 radialAxis = normalize(site + 0.15*uMusic.y*basis[0]*pulses.y + 0.20*uMusic.z*basis[1]*pulses.z);
 
-    // Bend toward the actual cursor ray from each needle's own foot. The
-    // outward component keeps nearby needles from folding through the skin.
     float squeeze = 0.055*uResonance.x-0.084*uKick;
     vec3 shape = vec3(1.035-0.50*squeeze,0.97+squeeze,1.0-0.35*squeeze);
-    vec3 root = site*shape*(1.105*(0.99+0.043*uLevel+0.021*uMusic.x));
-    root.x += 0.15*site.y*site.y*uResonance.y;
-    vec3 toHand = uPointerPole.xyz-root;
-    float distanceToHand = length(toHand);
-    float nearHand = uPointerPole.w*smoothstep(mix(0.02,0.53,sound),mix(0.77,0.93,sound),
-                                                dot(site,normalize(uPointerPole.xyz)));
-    vec3 handAxis = normalize(toHand + site*max(0.12-dot(toHand,site),0.0));
-    float reach = min(distanceToHand*min(0.99,0.69+0.26*seed+0.12*uGrip+0.07*uLevel*pulses.y),
-                      0.94+1.36*min(height,1.6)+0.65*uGrip);
-    vec3 free = crownAxis*crown*(1.0-0.89*uPointerPole.w)*(1.0-0.94*sound) + radialAxis*radial;
-    vec3 displacement = mix(free,handAxis*reach,nearHand);
+    vec3 pole = normalize(uPointerPole.xyz);
+    float toward = dot(site,pole);
+    vec3 across = site - pole*toward;
+    float nearHand = uPointerPole.w*smoothstep(0.30+0.12*sound,0.86,toward);
+    // Roots share a field bearing but keep their transverse normals. The
+    // longest blades frame a fan of shorter tips even over the front face.
+    vec3 handAxis = normalize((0.84+0.16*toward+0.10*uGrip)*pole + (1.15+0.30*seed)*across);
+    float extension = 0.78+0.36*smoothstep(1.15,3.45,length(uPointerPole.xyz))+0.17*uGrip;
+    float reach = extension*(0.26+1.05*height+0.55*aSite.z);
+    float crownWeight = 1.0-sound*(uBursts[0].w+uBursts[1].w);
+    vec3 displacement = mix(crownAxis*crown*crownWeight,handAxis*reach,nearHand);
+    displacement += radialAxis*radial*(1.0-0.50*nearHand);
     float force = length(displacement);
     vec3 axis = displacement/max(force,0.00001);
 
@@ -187,11 +195,11 @@ export const sphereVertex = surfaceHeader + /* glsl */ `
     vec2 slope = vec2(needleProfile(localQ+e,turn)-needleProfile(localQ-e,turn),
                       needleProfile(localQ+e.yx,turn)-needleProfile(localQ-e.yx,turn))/(2.0*e.x*aSite.y);
     vec3 bend = (basis[0]*(seed-0.5) + basis[1]*sin(34.0*seed+0.51*uTravel))*(0.036+0.024*uResonance.z);
-    float t = clamp(shaft/0.52,0.0,1.0);
-    float turnOut = t*t*(3.0-2.0*t);
-    vec3 direction = mix(site,axis,turnOut);
-    vec3 point = d*drop.x*shape + force*shaft*(direction+bend*shaft);
-    vec3 lift = force*(direction + shaft*(6.0/0.52)*t*(1.0-t)*(axis-site) + 2.0*bend*shaft);
+    float foot = 1.0-shaft;
+    vec3 shoulder = 0.21*(site-axis);
+    vec3 offset = shaft*(axis + bend*shaft) + shoulder*(1.0-foot*foot*foot*foot);
+    vec3 point = d*drop.x*shape + force*offset;
+    vec3 lift = force*(axis + 2.0*bend*shaft + 4.0*foot*foot*foot*shoulder);
     vec3 dx = (dqX*drop.x+d*dot(drop.yzw,dqX))*shape+lift*slope.x;
     vec3 dy = (dqY*drop.x+d*dot(drop.yzw,dqY))*shape+lift*slope.y;
     point.x += 0.15*d.y*d.y*uResonance.y;
@@ -231,6 +239,8 @@ export const peakVertex = surfaceHeader + rippleField + peakProfile + /* glsl */
   uniform float uPeakWidth;
   uniform vec2 uCrest;
   out vec3 vPool;
+  out vec2 vRestPool;
+  out vec2 vWaveSlope;
 
   float swell(vec2 p) {
     vec2 world = p + uCrest;
@@ -256,10 +266,9 @@ export const peakVertex = surfaceHeader + rippleField + peakProfile + /* glsl */
     float margin = 0.33*(uPoles[left+1].x - uPoles[left].x);
     float x = row.x + margin*outside + (uPeakWidth-abs(row.x)-margin)*outside*outside*outside;
     float depth = max(9.0, 4.4/projectionMatrix[1][1] - 4.0);
-    vec2 p = vec2(x, 2.40*a.y + depth*a.y*a.y*a.y + row.y*exp(-3.2*a.y*a.y));
+    vec2 p = vec2(x, 1.68*a.y + (depth+0.72)*a.y*a.y*a.y + row.y*exp(-3.2*a.y*a.y));
     float h = swell(p);
     vec2 shear = vec2(0.0);
-    mat2 jacobian = mat2(1.0);
     vec2 e = vec2(0.012, 0.0);
     vec2 slope = vec2(swell(p+e)-swell(p-e), swell(p+e.yx)-swell(p-e.yx))/(2.0*e.x);
     for (int i=0; i<7; i++) {
@@ -268,12 +277,7 @@ export const peakVertex = surfaceHeader + rippleField + peakProfile + /* glsl */
       float r = sqrt(dot(delta, delta) + 0.000009);
       vec2 jet = meniscus(r/pole.w);
       h += pole.z*jet.x;
-      // The tip moves farther than its foot. Differentiate the same bend
-      // for the normal so the reflection follows the leaning column.
       shear += uPoleLean[i]*jet.x*jet.x;
-      vec2 bendSlope = (2.0*jet.x*jet.y/(r*pole.w))*delta;
-      jacobian += outerProduct(uPoleLean[i],bendSlope);
-      float derivative = pole.z*jet.y/pole.w;
       float k = 6.1 + 0.55*float(i);
       float phase = k*r - uTravel*(0.79 + 0.062*float(i)) + 2.27*float(i);
       float falloff = exp(-1.02*r);
@@ -281,14 +285,15 @@ export const peakVertex = surfaceHeader + rippleField + peakProfile + /* glsl */
       float amplitude = uWaterMotion*(0.008 + 0.014*uMusic.y + 0.012*uKick)*pole.z;
       float wave = amplitude*falloff*sin(phase);
       h += wave*collar;
-      derivative += amplitude*falloff*k*cos(phase)*collar
-                  + wave*(8.0*r*(1.0-collar) - 1.02*collar);
+      float derivative = amplitude*falloff*k*cos(phase)*collar
+                       + wave*(8.0*r*(1.0-collar) - 1.02*collar);
       slope += derivative*delta/r;
     }
     vPool = vec3(p+shear,h);
+    vRestPool = p;
+    vWaveSlope = slope;
     float horizon = p.y + 0.26*sin((p.x+uCrest.x)*0.58-uTravel*0.15);
-    vec3 normal = cross(vec3(jacobian[0],slope.x),vec3(jacobian[1],slope.y));
-    surface(vec3(vPool.xy+uCrest,h), normal, 1.0-smoothstep(2.25, 6.45, horizon));
+    surface(vec3(vPool.xy+uCrest,h), vec3(0.0,0.0,1.0), 1.0-smoothstep(2.25, 6.45, horizon));
   }
 `;
 
@@ -424,12 +429,20 @@ const filmEncoding = /* glsl */ `
 `;
 
 const studioLight = filmEncoding + /* glsl */ `
+  // Integrate a Gaussian light with the reflected footprint of one pixel.
+  // Its energy stays finite as a strip becomes narrower than a sample.
+  float filteredCard(vec2 uv) {
+    vec2 dx = dFdx(uv), dy = dFdy(uv);
+    vec2 variance = 1.0 + (dx*dx+dy*dy)/6.0;
+    return exp(-dot(uv,uv/variance))*inversesqrt(variance.x*variance.y);
+  }
+
   float softbox(vec3 ray, vec3 axis, vec2 size) {
     vec3 side = normalize(cross(vec3(0.0, 1.0, 0.0), axis));
     vec3 up = cross(axis, side);
     float towards = dot(ray, axis);
     vec2 q = vec2(dot(ray, side), dot(ray, up)) / max(towards, 0.1) / size;
-    return exp(-dot(q, q)) * smoothstep(0.0, 0.21, towards);
+    return filteredCard(q) * smoothstep(0.0, 0.21, towards);
   }
 
   // A strip with a broad penumbra and a much brighter, narrow centre.
@@ -448,6 +461,7 @@ export const liquidFragment = /* glsl */ `
   in float vCollar;
   in float vCellMorph;
   in vec3 vSurface;
+  in vec3 vEyeRay;
   out vec4 outColor;
 ` + studioLight + /* glsl */ `
 
@@ -462,7 +476,7 @@ export const liquidFragment = /* glsl */ `
     vec2 uv = vec2(dot(hit,right),dot(hit,cross(axis,right)))/size;
     vec2 inner = uv*vec2(2.7,1.2);
     return smoothstep(0.01,0.22,toward)*smoothstep(0.0,0.21,travel)
-         * exp(-vec2(dot(uv,uv),dot(inner,inner)));
+         * vec2(filteredCard(uv),filteredCard(inner));
   }
 
   float cellRadiance(vec3 n, vec3 ray) {
@@ -518,7 +532,8 @@ export const liquidFragment = /* glsl */ `
 
   void main() {
     vec3 n = normalize(vNormal);
-    vec3 ray = reflect(vec3(0.0, 0.0, -1.0), n);
+    vec3 incident = uCloseup > 0.5 ? vec3(0.0,0.0,-1.0) : normalize(vEyeRay);
+    vec3 ray = reflect(incident,n);
     if (uCloseup > 0.5) {
       outColor = vec4(exposeFilm(cellRadiance(n, ray)), 1.0);
       return;
@@ -551,10 +566,28 @@ export const waterFragment = /* glsl */ `
   uniform vec3 uMusic;
   uniform float uTravel;
   in vec3 vPool;
-  in vec3 vNormal;
+  in vec2 vRestPool;
+  in vec2 vWaveSlope;
   in float vCoverage;
   out vec4 outColor;
 ` + peakProfile + studioLight + /* glsl */ `
+  // Evaluate the curved surface at the shaded point. Interpolating vertex
+  // normals makes narrow reflections trace the rows of the pool mesh.
+  vec3 poolNormal() {
+    vec2 slope = vWaveSlope;
+    mat2 jacobian = mat2(1.0);
+    for (int i=0; i<7; i++) {
+      vec4 pole = uPoles[i];
+      vec2 delta = vRestPool-pole.xy;
+      float r = sqrt(dot(delta,delta)+0.000009);
+      vec2 jet = meniscus(r/pole.w);
+      vec2 gradient = delta*(jet.y/(r*pole.w));
+      slope += pole.z*gradient;
+      jacobian += outerProduct(uPoleLean[i],2.0*jet.x*gradient);
+    }
+    return normalize(cross(vec3(jacobian[0],slope.x),vec3(jacobian[1],slope.y)));
+  }
+
   // Slope of a band-limited capillary wave. Waves below a screen pixel
   // disappear gradually, especially on the far side of the pool.
   vec2 capillary(vec2 k, float phase, float amplitude) {
@@ -567,9 +600,7 @@ export const waterFragment = /* glsl */ `
     vec2 uv = (origin.xy+travel*ray.xy-center)/width;
     uv.x *= 0.6164;
     // Integrate the card over the reflected pixel footprint at grazing angles.
-    vec2 footprint = fwidth(uv);
-    vec2 variance = 1.0 + footprint*footprint/6.0;
-    return exp(-dot(uv,uv/variance))*inversesqrt(variance.x*variance.y)
+    return filteredCard(uv)
          * smoothstep(0.04,0.16,ray.z)*smoothstep(0.0,0.16,travel);
   }
 
@@ -603,7 +634,7 @@ export const waterFragment = /* glsl */ `
     vec2 slopes = capillary(k1, dot(k1,p) + 1.15*bend - 1.78*uTravel, 0.0029 + 0.0027*uMusic.y)
                 + fine*capillary(k2, dot(k2,p) - 1.53*bend - 2.34*uTravel, 0.0011 + 0.0015*uMusic.z)
                 + fine*capillary(k3, dot(k3,p) + 2.11*bend + 3.38*uTravel, 0.0004 + 0.0008*uMusic.z);
-    vec3 localN = normalize(transpose(normalMatrix)*normalize(vNormal));
+    vec3 localN = poolNormal();
     localN = normalize(localN - vec3(uWaterMotion*slopes*localN.z*smoothstep(0.15,0.80,localN.z), 0.0));
     vec3 n = normalize(normalMatrix*localN);
     vec3 ray = reflect(vec3(0.0,0.0,-1.0), n);
@@ -685,19 +716,42 @@ const focusBands = /* glsl */ `
   uniform float uFocus;
   uniform float uAperture;
   uniform bool uSoftenSilhouette;
+  uniform vec3 uClip;  // Camera z, near plane, far plane.
 
   // Distances are in film pixels at a 900-pixel image height.
-  const float middleRadius = 4.8;
-  const float wideRadius = 16.5;
+  vec2 apertureRadii() {
+    return uSoftenSilhouette ? vec2(4.25,9.6) : vec2(4.8,16.5);
+  }
+
+  float filmDepth(ivec2 p, float coverage) {
+    float depth = texelFetch(uDepth,p,0).x;
+    // MSAA can resolve colour coverage on a thin edge while its depth sample
+    // lands on the backdrop. Borrow surface depth before choosing a blur band.
+    if (depth >= 1.0 && coverage > 0.0) {
+      ivec2 limit = textureSize(uDepth,0)-1;
+      ivec2 x = ivec2(1,0), y = x.yx;
+      depth = min(texelFetch(uDepth,min(p+x,limit),0).x,texelFetch(uDepth,max(p-x,ivec2(0)),0).x);
+      depth = min(depth,min(texelFetch(uDepth,min(p+y,limit),0).x,texelFetch(uDepth,max(p-y,ivec2(0)),0).x));
+    }
+    return depth;
+  }
+
+  float eyeDistance(float depth) {
+    if (uSoftenSilhouette) return uClip.y*uClip.z/mix(uClip.z,uClip.y,depth);
+    return mix(uClip.y,uClip.z,depth);
+  }
 
   vec3 focusWeights(float depth, vec2 uv) {
-    float z = 16.9 - 54.9*depth;
+    float distanceToLens = eyeDistance(depth);
+    float z = uClip.x-distanceToLens;
     float focusPlane = uFocus;
     if (uSoftenSilhouette) focusPlane += dot(uv-0.5,vec2(-0.78,0.34));
-    float miss = max(0.0,abs(z-focusPlane) - (uSoftenSilhouette ? 0.17 : 0.12));
-    float blur = (uSoftenSilhouette ? 0.4 : 2.45) + uAperture*(uSoftenSilhouette ? 12.6 : 6.8)*miss;
-    float sharp = 1.0-smoothstep(0.55,middleRadius,blur);
-    float wide = smoothstep(middleRadius,wideRadius,blur);
+    float miss = max(0.0,abs(z-focusPlane) - (uSoftenSilhouette ? 0.28 : 0.12));
+    if (uSoftenSilhouette) miss *= (uClip.x-focusPlane)/distanceToLens;
+    float blur = (uSoftenSilhouette ? 0.4 : 2.45) + uAperture*(uSoftenSilhouette ? 9.6 : 6.8)*miss;
+    vec2 radii = apertureRadii();
+    float sharp = 1.0-smoothstep(0.55,radii.x,blur);
+    float wide = smoothstep(radii.x,radii.y+(uSoftenSilhouette ? 2.0 : 0.0),blur);
     return vec3(sharp,1.0-sharp-wide,wide);
   }
 `;
@@ -718,7 +772,7 @@ export const defocusFragment = /* glsl */ `
     for (int j=0; j<2; j++) for (int i=0; i<2; i++) {
       ivec2 p = min(origin+ivec2(i,j),limit);
       vec4 film = texelFetch(uPicture,p,0);
-      float depth = texelFetch(uDepth,p,0).x;
+      float depth = filmDepth(p,film.a);
       vec3 weights = focusWeights(depth,(vec2(p)+0.5)*uPixel);
       middle += 0.25*film*weights.y;
       wide += 0.25*film*weights.z;
@@ -750,13 +804,14 @@ export const lensFragment = /* glsl */ `
     return c;
   }
 
-  vec3 layeredFilm(vec2 uv, float depth) {
-    vec4 source = textureLod(uPicture,uv,0.0);
+  vec3 layeredFilm(vec2 uv, float depth, vec4 source) {
     vec4 sharp = source*focusWeights(depth,uv).x;
     if (sharp.a >= 1.0) return sharp.rgb;
     vec2 scale = vec2(textureSize(uPicture,0))/(2.0*vec2(textureSize(uMiddle,0)));
     vec2 filmPixel = vec2(uPixel.x/uPixel.y,1.0)*scale/900.0;
     float pixelsPerUnit = 0.5/(900.0*uPixel.y);
+    vec2 radii = apertureRadii();
+    float middleRadius = radii.x, wideRadius = radii.y;
     vec4 soft = blurLayer(uMiddle,uv*scale,filmPixel*middleRadius,log2(max(1.0,0.66*middleRadius*pixelsPerUnit)))
               + blurLayer(uWide,uv*scale,filmPixel*wideRadius,log2(max(1.0,0.66*wideRadius*pixelsPerUnit)));
     // Defocus changes the silhouette's coverage. Well inside it, fluctuations
@@ -776,14 +831,16 @@ export const lensFragment = /* glsl */ `
 
   void main() {
     vec2 uv = 0.5+0.5*vScreen;
-    float depth = texture(uDepth,uv).x;
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    vec4 source = texelFetch(uPicture,p,0);
+    float depth = filmDepth(p,source.a);
     if (uLayered) {
-      float grey = displayFilm(layeredFilm(uv,depth)) + (grain()-0.5)*(0.80/255.0);
+      float grey = displayFilm(layeredFilm(uv,depth,source)) + (grain()-0.5)*(0.80/255.0);
       outColor = vec4(vec3(grey),1.0);
       return;
     }
     // The water shot uses its original shallow aperture.
-    float defocus = depth < 0.999 ? min(1.45,abs(16.9-54.9*depth-uFocus)) : 0.16;
+    float defocus = depth < 0.999 ? min(1.45,abs(uClip.x-eyeDistance(depth)-uFocus)) : 0.16;
     float blur = (0.34+6.6*defocus)*uAperture + 1.6*uAperture*uAperture*uAperture;
     vec2 filmPixel = vec2(uPixel.x/uPixel.y,1.0)/900.0;
     vec2 radius = filmPixel*blur;

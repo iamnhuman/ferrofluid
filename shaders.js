@@ -427,6 +427,7 @@ export const cellsVertex = surfaceHeader + rippleField + cellModel + /* glsl */ 
   uniform float uCellWidth;
   uniform vec2 uHand;
   out vec3 vCellDirection;
+  out vec2 vCellXY;
   out vec4 vCellBody;
   out vec2 vPatch;
   flat out vec3 vBrush;
@@ -489,6 +490,7 @@ export const cellsVertex = surfaceHeader + rippleField + cellModel + /* glsl */ 
     vec4 relief = cellRelief(sums,size,k,vPatch,material);
     vec3 normal;
     vec3 p = deformCell(d,body+relief.x,gradient+relief.yzw,rotation,vBrush,normal);
+    vCellXY = p.xy;
     surface(transpose(rotation)*p*uCellWidth,transpose(rotation)*normal,1.0);
   }
 `;
@@ -497,6 +499,10 @@ export const cellsVertex = surfaceHeader + rippleField + cellModel + /* glsl */ 
 // additive through alpha blending, MSAA resolves, and mipmap filtering.
 const filmRanges = "const vec3 filmRanges = vec3(0.0625, 0.9375, 7.0);\n";
 const filmEncoding = filmRanges + /* glsl */ `
+
+  float grain() {
+    return fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(0.06711056,0.00583715))));
+  }
 
   vec3 exposeFilm(float light) {
     return clamp((vec3(light) - vec3(0.0, 0.0625, 1.0))/filmRanges, 0.0, 1.0);
@@ -520,12 +526,18 @@ const studioLight = filmEncoding + /* glsl */ `
     return exp(-dot(uv,uv/variance))*inversesqrt(variance.x*variance.y);
   }
 
-  float softbox(vec3 ray, vec3 axis, vec2 size) {
+  vec2 projectCard(vec3 ray, vec3 axis, vec2 size, out float facing) {
     vec3 side = normalize(cross(vec3(0.0, 1.0, 0.0), axis));
     vec3 up = cross(axis, side);
     float towards = dot(ray, axis);
-    vec2 q = vec2(dot(ray, side), dot(ray, up)) / max(towards, 0.1) / size;
-    return filteredCard(q) * smoothstep(0.0, 0.21, towards);
+    facing = smoothstep(0.0,0.21,towards);
+    return vec2(dot(ray,side),dot(ray,up))/max(towards,0.1)/size;
+  }
+
+  float softbox(vec3 ray, vec3 axis, vec2 size) {
+    float facing;
+    vec2 q = projectCard(ray,axis,size,facing);
+    return filteredCard(q)*facing;
   }
 
   // A strip with a broad penumbra and a much brighter, narrow centre.
@@ -545,6 +557,7 @@ export const cellsFragment = /* glsl */ `
   uniform vec3 uMusic, uResonance;
   uniform float uLevel, uMacro, uKick, uGrip, uTravel;
   in vec3 vCellDirection;
+  in vec2 vCellXY;
   in vec4 vCellBody;
   in vec2 vPatch;
   flat in vec3 vBrush;
@@ -552,6 +565,22 @@ export const cellsFragment = /* glsl */ `
   flat in highp uvec3 vNearby;
   out vec4 outColor;
 ` + cellModel + studioLight + /* glsl */ `
+  float cross2(vec2 a, vec2 b) { return a.x*b.y-a.y*b.x; }
+
+  // Integrate both widths of the reflected strip over the same pixel. The
+  // footprint is usually long and diagonal when a curved wall turns edge-on.
+  vec2 cellStrip(vec3 ray, vec3 axis, vec2 size) {
+    float facing;
+    vec2 q = projectCard(ray,axis,size,facing);
+    vec2 dx = dFdx(q), dy = dFdy(q);
+    vec2 widths = vec2(1.0,0.25); // squared Gaussian radii of the penumbra and core
+    float area = cross2(dx,dy)/6.0;
+    vec2 det = widths*(widths+(dot(dx,dx)+dot(dy,dy))/6.0)+area*area;
+    vec2 offset = vec2(cross2(q,dx),cross2(q,dy));
+    vec2 distance = widths*dot(q,q)+dot(offset,offset)/6.0;
+    return facing*widths*inversesqrt(det)*exp(-distance/det);
+  }
+
   float cellRadiance(vec3 n, vec3 ray, vec2 material, float face, float cluster) {
     float r = material.x;
     float seed = material.y;
@@ -588,20 +617,19 @@ export const cellsFragment = /* glsl */ `
     vec3 rightPanel = normalize(vec3(0.81, 0.31, -0.46));
     vec3 leftPanel = normalize(vec3(-0.68, 0.64, -0.36));
     vec2 slitSize = vec2(0.23,0.064);
-    float slit = softbox(ray,rightPanel,slitSize) + softbox(ray,leftPanel,slitSize.yx);
-    float core = softbox(ray,rightPanel,0.5*slitSize) + softbox(ray,leftPanel,0.5*slitSize.yx);
-    light += seam*(0.19*slit + 0.86*core);
+    vec2 slit = cellStrip(ray,rightPanel,slitSize) + cellStrip(ray,leftPanel,slitSize.yx);
+    light += seam*dot(vec2(0.19,0.86),slit);
     // Convolve the reflected strip with the pixel footprint. The integrated
     // energy stays constant when a crease rolls almost edge-on.
     vec2 dr = vec2(dFdx(r),dFdy(r));
     float creaseWidth = 0.024;
     float variance = creaseWidth*creaseWidth + dot(dr,dr)/6.0;
     float crease = creaseWidth*inversesqrt(variance)*exp(-(r-0.92)*(r-0.92)/variance);
-    float seamCard = softbox(ray, normalize(vec3(-0.59, 0.46, 0.67)), vec2(0.34, 0.074))
-                   + 0.68*softbox(ray, normalize(vec3(0.52, -0.19, 0.83)), vec2(0.062, 0.26));
-    light += crease*(0.49*seamCard + 1.65*stripCore(seamCard));
+    vec2 seamCard = cellStrip(ray, normalize(vec3(-0.59, 0.46, 0.67)), vec2(0.34, 0.074))
+                  + vec2(0.68,0.214)*cellStrip(ray, normalize(vec3(0.52, -0.19, 0.83)), vec2(0.062, 0.26));
+    light += crease*dot(vec2(0.49,1.65),seamCard);
     float rim = pow(1.0 - clamp(n.z, 0.0, 1.0), 3.8);
-    float sideCard = softbox(ray, normalize(vec3(-0.46,0.36,-0.81)), vec2(1.20,0.39));
+    float sideCard = cellStrip(ray, normalize(vec3(-0.46,0.36,-0.81)), vec2(1.20,0.39)).x;
     light += rim*(0.20+0.28*macro)*sideCard;
 
     // Limit the crown glint to one small reflection per cup, including when
@@ -615,10 +643,7 @@ export const cellsFragment = /* glsl */ `
     return 0.0010 + light;
   }
 
-  void main() {
-    vec3 d = normalize(vCellDirection);
-    float size = mix(0.245,0.50,uMacro);
-    float k = 6.8/(size*size);
+  vec3 sampleCell(vec3 d, float size, float k, mat3 rotation, out vec3 normal, out vec2 material) {
     CellMoments sums = emptyMoments();
     uvec3 nearby = vNearby;
     // At grazing angles the neighbouring pixels used for light derivatives
@@ -637,15 +662,39 @@ export const cellsFragment = /* glsl */ `
         bits ^= lowest;
       }
     }
-    vec2 material;
     vec4 relief = cellRelief(sums,size,k,vPatch,material);
+    return deformCell(d,vCellBody.x+relief.x,vCellBody.yzw+relief.yzw,rotation,vBrush,normal);
+  }
+
+  void main() {
     mat3 rotation = mat3(normalize(normalMatrix[0]),normalize(normalMatrix[1]),normalize(normalMatrix[2]));
-    vec3 normal;
-    deformCell(d,vCellBody.x+relief.x,vCellBody.yzw+relief.yzw,rotation,vBrush,normal);
+    float size = mix(0.245,0.50,uMacro);
+    float k = 6.8/(size*size);
+    vec3 d = normalize(vCellDirection), normal;
+    vec2 material;
+    vec3 surfacePoint = sampleCell(d,size,k,rotation,normal,material);
+    // A rasterized triangle spans a chord of the rolled liquid. At grazing
+    // angles its interpolated material point can miss the viewing ray by
+    // several pixels. Project back onto the curved surface before shading.
+    vec2 pixel = max(vec2(0.0000001),vec2(dFdx(vCellXY.x),dFdy(vCellXY.y)));
+    vec2 miss = (vCellXY-surfacePoint.xy)/pixel;
+    vec2 dx = dFdx(surfacePoint.xy)/pixel, dy = dFdy(surfacePoint.xy)/pixel;
+    vec3 du = dFdx(d), dv = dFdy(d);
+    if (dot(miss,miss) > 0.0025) {
+      float det = dx.x*dy.y-dx.y*dy.x;
+      vec2 correction = vec2(miss.x*dy.y-miss.y*dy.x,dx.x*miss.y-dx.y*miss.x)
+                      * det/(det*det+0.025);
+      vec3 stepD = du*correction.x + dv*correction.y;
+      // At a fold two points may project onto the same ray. Stay on the
+      // local sheet when its projected tangent becomes singular.
+      stepD *= min(1.0,${0.5*CELL_TRIANGLE_SPAN}/max(0.000001,length(stepD)));
+      d = normalize(d+stepD);
+      sampleCell(d,size,k,rotation,normal,material);
+    }
     vec3 n = normalize(normal);
     float face = smoothstep(-0.08,0.76,(rotation*d).z);
     float light = cellRadiance(n,reflect(vec3(0.0,0.0,-1.0),n),material,face,vPatch.y);
-    outColor = vec4(exposeFilm(light),1.0);
+    outColor = vec4(exposeFilm(light)+(grain()-0.5)/255.0,1.0);
   }
 `;
 
@@ -840,10 +889,6 @@ export const studioVertex = /* glsl */ `
 `;
 
 const studioExposure = /* glsl */ `
-  float grain() {
-    return fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(0.06711056,0.00583715))));
-  }
-
   vec3 studioFilm(vec2 screen, float studio, bool sphereShot) {
     vec2 p = screen*vec2(0.83,0.73) - vec2(-0.06,0.14);
     float cloud = exp(-dot(p,p)*1.68);
@@ -1098,6 +1143,28 @@ export const lensFragment = /* glsl */ `
     #endif
   }
 
+  vec2 sharpExposure(ivec2 p) {
+    vec4 source = texelFetch(uPicture,p,0);
+    if (source.a == 0.0) return vec2(0.0);
+    float coc = signedDefocus(filmDepth(p,source.a),(vec2(p)+0.5)*uPixel);
+    return vec2(dot(source.rgb,filmRanges),source.a)*focusWeights(coc).x;
+  }
+
+  // An HD film pixel grid can be sqrt(2) times finer than the display.
+  // Integrate each covered sharp texel after assigning its own focal weight.
+  vec2 resolveCellPixel(vec2 centre, vec2 extent, ivec2 limit) {
+    vec2 lo = centre-0.5*extent, hi = centre+0.5*extent;
+    ivec2 first = ivec2(floor(lo));
+    vec2 sum = vec2(0.0);
+    for (int y=0; y<3; ++y) for (int x=0; x<3; ++x) {
+      ivec2 p = first+ivec2(x,y);
+      vec2 area = max(vec2(0.0),min(hi,vec2(p)+1.0)-max(lo,vec2(p)));
+      float weight = area.x*area.y;
+      if (weight > 0.0) sum += weight*sharpExposure(clamp(p,ivec2(0),limit));
+    }
+    return sum/(extent.x*extent.y);
+  }
+
   float layeredFilm(vec2 uv, vec2 sharp) {
     vec2 coords = uv*vec2(textureSize(uPicture,0))/(2.0*vec2(textureSize(uFarFilm,0)));
     // Each pair carries premultiplied scene light and its optical coverage.
@@ -1128,17 +1195,23 @@ export const lensFragment = /* glsl */ `
   void main() {
     vec2 uv = 0.5+0.5*vScreen;
     ivec2 size = textureSize(uPicture,0);
-    ivec2 p = clamp(ivec2(uv*vec2(size)),ivec2(0),size-1);
-    vec4 source = texelFetch(uPicture,p,0);
-    float depth = filmDepth(p,source.a);
+    vec2 centre = uv*vec2(size);
+    ivec2 p = clamp(ivec2(centre),ivec2(0),size-1);
     if (uLayered) {
-      float coc = signedDefocus(depth,(vec2(p)+0.5)*uPixel);
-      vec2 sharp = vec2(dot(source.rgb,filmRanges),source.a)*focusWeights(coc).x;
+      vec2 extent = fwidth(centre);
+      vec2 sharp = vec2(0.0);
+      if (uHD && !uSoftenSilhouette && any(greaterThan(extent,vec2(1.001)))) {
+        sharp = resolveCellPixel(centre,extent,size-1);
+      } else if (uHD || uSoftenSilhouette) {
+        sharp = sharpExposure(p);
+      }
       float grey = displayLight(layeredFilm(uv,sharp)) + (grain()-0.5)*(0.80/255.0);
       outColor = vec4(vec3(grey),1.0);
       return;
     }
     // The water shot uses its original shallow aperture.
+    vec4 source = texelFetch(uPicture,p,0);
+    float depth = filmDepth(p,source.a);
     float defocus = depth < 0.999 ? min(1.45,abs(uClip.x-eyeDistance(depth)-uFocus)) : 0.16;
     float blur = (0.34+6.6*defocus)*uAperture + 1.6*uAperture*uAperture*uAperture;
     if (uHD && blur < 0.45) {

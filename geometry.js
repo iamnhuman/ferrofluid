@@ -236,7 +236,7 @@ function cellNuclei(count) {
 }
 
 export const CELL_COUNT = 74;
-const cellColumns = 320, cellRows = 208;
+const cellColumns = 384, cellRows = 248;
 // Maximum angular separation within a triangle of either cell mesh.
 export const CELL_TRIANGLE_SPAN = Math.hypot(2*Math.PI/cellColumns, Math.PI/cellRows) + 0.00001;
 
@@ -268,6 +268,6 @@ export function createCellSurface() {
   }
   update(0);
   // In the macro shot a single folded rim spans hundreds of screen pixels.
-  const createGeometry = detailed => new SphereGeometry(1, detailed ? 448 : cellColumns, detailed ? 296 : cellRows);
+  const createGeometry = detailed => new SphereGeometry(1, detailed ? 544 : cellColumns, detailed ? 352 : cellRows);
   return { createGeometry, sites, update };
 }

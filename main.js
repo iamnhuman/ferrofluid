@@ -14,6 +14,10 @@ const showStatus = (message) => {
 
 function attachControls(field) {
   let heldPointer = null;
+  const touches = new Map();
+  let pinching = false;
+  let lastSpan = 0;
+  let gestureScale = 0;
   let keyboardActive = false;
   let keyboardX = 0;
   let keyboardY = 0;
@@ -36,33 +40,93 @@ function attachControls(field) {
     field.setPressed(active);
   }
 
+  function touchSpan() {
+    if (touches.size !== 2) return 0;
+    const [a,b] = touches.values();
+    return Math.hypot(a.clientX-b.clientX, a.clientY-b.clientY);
+  }
+
   function finishPointer(event) {
+    if (touches.delete(event.pointerId) && pinching) {
+      lastSpan = touchSpan();
+      pinching = touches.size > 0;
+      return;
+    }
     if (event.pointerId !== heldPointer) return;
     heldPointer = null;
     setPressed(false);
-    if (event.type !== "pointerup" || event.pointerType !== "mouse" || !movePointer(event)) field.release();
+    if (event.type !== "pointerup" || event.pointerType !== "mouse" || !movePointer(event)) {
+      field.release({ cancelImpulse: event.type !== "pointerup" });
+    }
   }
 
   stage.addEventListener("pointermove", (event) => {
-    if (!event.isPrimary || (heldPointer !== null && event.pointerId !== heldPointer)) return;
+    if (touches.has(event.pointerId)) {
+      touches.set(event.pointerId,event);
+      if (pinching) {
+        const span = touchSpan();
+        if (span && lastSpan) field.setZoom(field.zoom*span/lastSpan);
+        lastSpan = span;
+        return;
+      }
+    }
+    if (pinching || !event.isPrimary || (heldPointer !== null && event.pointerId !== heldPointer)) return;
     movePointer(event);
   });
 
   stage.addEventListener("pointerleave", () => {
-    if (heldPointer === null) field.release();
+    if (heldPointer === null && !pinching) field.release();
   });
 
   stage.addEventListener("pointerdown", (event) => {
-    if (!event.isPrimary || event.button !== 0 || heldPointer !== null) return;
+    if (event.pointerType === "touch") {
+      touches.set(event.pointerId,event);
+      stage.setPointerCapture(event.pointerId);
+      if (touches.size >= 2) {
+        if (!pinching) {
+          heldPointer = null;
+          setPressed(false);
+          field.release({ cancelImpulse: true });
+        }
+        pinching = true;
+        lastSpan = touchSpan();
+        return;
+      }
+    }
+    if (pinching || !event.isPrimary || event.button !== 0 || heldPointer !== null) return;
     heldPointer = event.pointerId;
     keyboardActive = false;
-    stage.setPointerCapture(event.pointerId);
+    if (event.pointerType !== "touch") stage.setPointerCapture(event.pointerId);
     movePointer(event);
     setPressed(true);
   });
 
   for (const event of ["pointerup", "pointercancel", "lostpointercapture"]) {
     stage.addEventListener(event, finishPointer);
+  }
+
+  stage.addEventListener("wheel", (event) => {
+    event.preventDefault();
+    if (pinching || gestureScale) return;
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1;
+    const delta = Math.max(-240,Math.min(240,event.deltaY*unit));
+    field.setZoom(field.zoom*Math.exp(-delta*(event.ctrlKey ? 0.009 : 0.0012)));
+  }, { passive: false });
+
+  // Desktop Safari delivers trackpad pinches as gestures. Touchscreens use
+  // the two captured pointers above, including when a finger leaves the stage.
+  for (const type of ["gesturestart","gesturechange","gestureend"]) {
+    stage.addEventListener(type, (event) => {
+      event.preventDefault();
+      if (type === "gestureend" || touches.size) {
+        gestureScale = 0;
+      } else if (type === "gesturestart") {
+        gestureScale = event.scale;
+      } else if (gestureScale && event.scale > 0) {
+        field.setZoom(field.zoom*event.scale/gestureScale);
+        gestureScale = event.scale;
+      }
+    }, { passive: false });
   }
 
   const arrows = {
@@ -73,7 +137,12 @@ function attachControls(field) {
   };
 
   stage.addEventListener("keydown", (event) => {
-    if (heldPointer !== null || event.altKey || event.metaKey || event.ctrlKey) return;
+    if (heldPointer !== null || pinching || event.altKey || event.metaKey || event.ctrlKey) return;
+    if (["+", "=", "-", "0"].includes(event.key)) {
+      event.preventDefault();
+      field.setZoom(event.key === "0" ? 1 : field.zoom*(event.key === "-" ? 1/1.08 : 1.08));
+      return;
+    }
     const direction = arrows[event.key];
     if (!direction && event.code !== "Space") return;
 

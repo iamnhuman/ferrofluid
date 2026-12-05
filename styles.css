@@ -40,10 +40,6 @@ button {
   display: block;
 }
 
-.stage[data-hd] canvas {
-  image-rendering: pixelated;
-}
-
 .stage[data-pulling] {
   cursor: grabbing;
 }

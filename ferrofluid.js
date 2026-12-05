@@ -248,6 +248,7 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
   let frame = 0;
   let lastFrame = 0;
   let halfWidth = 3;
+  let targetZoom = 1;
   let bassAverage = 0;
   let levelAverage = 0;
   let midAverage = 0;
@@ -290,8 +291,8 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
   // Project the hand onto the near hemisphere in scene units. Beyond the
   // limb the hyperbolic continuation keeps the direction and slope continuous.
   function sphereBearing(point, size, direction) {
-    const hx = (halfWidth*point.x-sphere.position.x)/(1.12*size);
-    const hy = (camera.top*point.y-sphere.position.y)/(1.12*size);
+    const hx = (filmExtent.x*point.x-sphere.position.x)/(1.12*size);
+    const hy = (filmExtent.y*point.y-sphere.position.y)/(1.12*size);
     const r = Math.hypot(hx,hy);
     const z = r < Math.SQRT1_2 ? Math.sqrt(1-r*r) : 0.5/r;
     direction.set(hx,hy,z).normalize();
@@ -344,8 +345,8 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
       ripples[i] = crest.x + poles[4 * pole];
       ripples[i + 1] = crest.y + poles[4 * pole + 1];
     } else if (usingPointer) {
-      ripples[i] = (hand.x*halfWidth-cells.position.x)/cells.scale.x;
-      ripples[i+1] = (hand.y*camera.top-cells.position.y)/cells.scale.x;
+      ripples[i] = (hand.x*filmExtent.x-cells.position.x)/cells.scale.x;
+      ripples[i+1] = (hand.y*filmExtent.y-cells.position.y)/cells.scale.x;
     } else {
       ripples[i] = magnet.x * cellWidth.value * 0.73;
       ripples[i + 1] = magnet.y * cellWidth.value * 0.73;
@@ -420,6 +421,10 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     frame = 0;
     const dt = lastFrame ? Math.min((now - lastFrame) / 1000, 0.05) : 1 / 60;
     lastFrame = now;
+    if (camera.zoom !== targetZoom) {
+      const remaining = (camera.zoom-targetZoom)*Math.exp(-18*dt);
+      updateProjection(Math.abs(remaining) < 0.0001 ? targetZoom : targetZoom+remaining);
+    }
     const time = shared.uTime.value += dt;
     let cellViewMoving = false;
 
@@ -544,7 +549,8 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
       focus.value += (focalDepth-focus.value)*(1-Math.exp(-dt*5.0));
       aperture.value = 0.93-0.13*sound;
     } else if (mode === "peak") {
-      crest.set(magnet.x * Math.min(halfWidth * (usingPointer ? 0.17 : 0.13), 1.4), magnet.y * 0.56);
+      const reachX = usingPointer ? 0.17*filmExtent.x : 0.13*halfWidth;
+      crest.set(magnet.x*Math.min(reachX,1.4), magnet.y*0.56/(usingPointer ? camera.zoom : 1));
       const excitation = Math.max(audioActive ? drive : 0, pressed ? shared.uGrip.value*0.78 : 0);
       waterMotion.value += (excitation-waterMotion.value)*(1-Math.exp(-dt*(excitation > waterMotion.value ? 12 : 4.3)));
       if (excitation === 0 && waterMotion.value < 0.001) waterMotion.value = 0;
@@ -569,8 +575,8 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
       const roll = -0.22 + free*(0.16*resonance.y+0.09*drive*rock) - 0.13*follow*cellDrag.x;
       cellOrientation.setFromEuler(cellAngles.set(pitch,yaw,roll));
       cells.quaternion.slerp(cellOrientation,ease);
-      const panX = free*(0.22*magnet.x+0.27*drive*sway) + follow*(0.67-0.16*close)*halfWidth*cellFollow.x;
-      const panY = 0.13 + free*(0.18*magnet.y-0.20*drive*rock) + follow*(0.67-0.18*close)*camera.top*cellFollow.y;
+      const panX = free*(0.22*magnet.x+0.27*drive*sway) + follow*(0.67-0.16*close)*filmExtent.x*cellFollow.x;
+      const panY = 0.13 + free*(0.18*magnet.y-0.20*drive*rock) + follow*(0.67-0.18*close)*filmExtent.y*cellFollow.y;
       cellPan.set(panX,panY+0.12*resonance.x,0);
       cells.position.lerp(cellPan,ease);
       cellViewMoving = Math.abs(size-cells.scale.x) > 0.0005 || cells.position.distanceToSquared(cellPan) > 0.00000025
@@ -607,7 +613,7 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
       || Math.abs(grip - shared.uGrip.value) > 0.002 || music.lengthSq() > 0.000002;
     const cellSettling = mode === "cells" && (cellViewMoving || cellPace > 0 || Math.abs(cellScrub) > 0.0001 || followVelocity.lengthSq() > 0.00001 || Math.abs(cellDrag.z-Number(usingPointer)) > 0.002);
     const waterSettling = mode === "peak" && !pressed && waterMotion.value > 0;
-    if (audioActive || settling || cellSettling || waterSettling || fieldTail > 0 ||
+    if (camera.zoom !== targetZoom || audioActive || settling || cellSettling || waterSettling || fieldTail > 0 ||
         level.value + kick.value > 0.001 || time - lastRipple < 3.2) requestFrame();
   }
 
@@ -630,6 +636,14 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     }
   }
 
+  function updateProjection(zoom) {
+    camera.zoom = dropCamera.zoom = zoom;
+    camera.updateProjectionMatrix();
+    dropCamera.updateProjectionMatrix();
+    filmExtent.set(halfWidth/zoom,camera.top/zoom);
+    peakWidth.value = Math.max(12,filmExtent.x+5);
+  }
+
   function resize() {
     const width = canvas.clientWidth;
     const height = canvas.clientHeight;
@@ -638,24 +652,20 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     const aspect = width / height;
     const halfHeight = Math.max(2.66, 1.43 / aspect);
     halfWidth = halfHeight * aspect;
-    filmExtent.set(halfWidth,halfHeight);
     camera.left = -halfWidth;
     camera.right = halfWidth;
     camera.top = halfHeight;
     camera.bottom = -halfHeight;
-    camera.updateProjectionMatrix();
     dropCamera.aspect = aspect;
     dropCamera.fov = Math.atan(halfHeight/dropCamera.position.z)*360/Math.PI;
-    dropCamera.updateProjectionMatrix();
-    peakWidth.value = Math.max(12, halfWidth + 5.0);
+    updateProjection(camera.zoom);
     cellWidth.value = Math.max(1.65, Math.min(2.48, halfWidth * 0.78));
 
     const nativeRatio = window.devicePixelRatio || 1;
     const normalRatio = Math.min(nativeRatio,2,Math.sqrt(4_800_000/(width*height)));
     const filmRatio = Math.min(normalRatio*(hd.value ? Math.SQRT2 : 1),
       renderer.capabilities.maxTextureSize/Math.max(width,height));
-    // The screen pass reads one sharp film texel per display pixel. An HD
-    // film larger than the display is never averaged by the browser.
+    // Keep the display at its native scale while the lens resolves the HD film.
     renderer.setPixelRatio(Math.min(nativeRatio,filmRatio));
     renderer.setSize(width, height, false);
     film.setSize(Math.max(1,Math.floor(width*filmRatio)),Math.max(1,Math.floor(height*filmRatio)));
@@ -735,6 +745,14 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
   return {
     requestFrame,
     setMode,
+    get zoom() { return targetZoom; },
+    setZoom(value) {
+      if (!Number.isFinite(value)) return;
+      const next = Math.max(0.85,Math.min(1.20,value));
+      if (next === targetZoom) return;
+      targetZoom = next;
+      requestFrame();
+    },
     setHD(enabled) {
       if (enabled === hd.value) return;
       hd.value = enabled;
@@ -749,8 +767,9 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
       fieldTail = 2.4;
       requestFrame();
     },
-    release() {
+    release({ cancelImpulse = false } = {}) {
       usingPointer = false;
+      if (cancelImpulse) impulse = false;
       fieldTail = 2.4;
       requestFrame();
     },

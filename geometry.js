@@ -1,5 +1,18 @@
 import { BufferAttribute, BufferGeometry, IcosahedronGeometry, SphereGeometry, Vector2, Vector3 } from "./vendor/three.module.min.js";
 
+function tangentFrame(n) {
+  const up = Math.abs(n.y) > 0.92 ? new Vector3(1,0,0) : new Vector3(0,1,0);
+  const x = up.cross(n).normalize(), y = n.clone().cross(x);
+  return { x, y, project: v => new Vector2(v.dot(x),v.dot(y)).divideScalar(v.dot(n)) };
+}
+
+function footRadius(ordered) {
+  return 0.98*Math.min(...ordered.map(({ p }, edge) => {
+    const next = ordered[(edge+1)%ordered.length].p;
+    return Math.abs(p.cross(next))/p.distanceTo(next);
+  }));
+}
+
 function sphericalCells(detail, jitterAmount) {
   const scaffold = new IcosahedronGeometry(1, detail);
   const vertices = scaffold.getAttribute("position");
@@ -40,18 +53,10 @@ function sphericalCells(detail, jitterAmount) {
   }
 
   return sites.map(({ n, corners, seed }) => {
-    const up = Math.abs(n.y) > 0.92 ? new Vector3(1, 0, 0) : new Vector3(0, 1, 0);
-    const tangent = up.cross(n).normalize();
-    const bitangent = n.clone().cross(tangent);
-    const project = (v) => new Vector2(v.dot(tangent), v.dot(bitangent)).divideScalar(v.dot(n));
+    const { project } = tangentFrame(n);
     const ordered = corners.map((corner) => ({ corner, p: project(corner) }));
     ordered.sort((a, b) => Math.atan2(a.p.y, a.p.x) - Math.atan2(b.p.y, b.p.x));
-    const radius = Math.min(...ordered.map(({ p }, edge) => {
-      const next = ordered[(edge + 1) % ordered.length].p;
-      return Math.abs(p.cross(next)) / p.distanceTo(next);
-    }));
-    // Keep the circular foot just inside the polygon, including at tangent edges.
-    return { n, project, ordered, radius: 0.98*radius, seed };
+    return { n, project, ordered, radius: footRadius(ordered), seed };
   });
 }
 
@@ -108,6 +113,45 @@ function spreadSites(directions, count, first) {
   return chosen;
 }
 
+// Insert small needles in the spaces between the original poles. In a site's
+// tangent plane every spherical Voronoi bisector is a straight line.
+function addFineNeedles(sites) {
+  const corners = [...new Set(sites.flatMap(site => site.ordered.map(edge => edge.corner)))];
+  const selected = spreadSites(corners, sites.length, 0);
+  const fine = selected.map((j, i) => {
+    const seed = ((i+1)*0.61803399) % 1;
+    return { n: corners[j], seed, height: 0.25+0.37*seed, reach: 0.22+0.43*seed, weight: 0.996 };
+  });
+  const all = sites.concat(fine);
+  for (const site of all) {
+    const n = site.n;
+    const { x, y, project } = tangentFrame(n);
+    let polygon = [new Vector2(-1,-1),new Vector2(1,-1),new Vector2(1,1),new Vector2(-1,1)];
+    for (const neighbour of all) {
+      const alignment = n.dot(neighbour.n);
+      if (site === neighbour || alignment < 0.84) continue;
+      const weight = neighbour.weight ?? 1;
+      const nx = -weight*neighbour.n.dot(x), ny = -weight*neighbour.n.dot(y);
+      const offset = (site.weight ?? 1)-weight*alignment;
+      const clipped = [];
+      let last = polygon[polygon.length-1];
+      let a = offset+nx*last.x+ny*last.y;
+      for (const next of polygon) {
+        const b = offset+nx*next.x+ny*next.y;
+        if ((a < 0) !== (b < 0)) clipped.push(last.clone().lerp(next,a/(a-b)));
+        if (b >= 0) clipped.push(next);
+        last = next;
+        a = b;
+      }
+      polygon = clipped;
+    }
+    site.project = project;
+    site.ordered = polygon.map(p => ({ p, corner: n.clone().addScaledVector(x,p.x).addScaledVector(y,p.y).normalize() }));
+    site.radius = footRadius(site.ordered);
+  }
+  return all;
+}
+
 export function sphereMesh(detailed = false) {
   const directions = [];
   const cells = [];
@@ -129,7 +173,8 @@ export function sphereMesh(detailed = false) {
   for (const i of spreadSites(sites.map(site => site.n), 34, 3)) {
     sites[i].reach = 1.20 + 0.58*sites[i].seed;
   }
-  const indices = tessellateCells(sites, detailed ? 32 : 23, detailed ? 10 : 7, ({ n, seed, radius, height, reach }, x, y) => {
+  const needles = detailed ? addFineNeedles(sites) : sites;
+  const indices = tessellateCells(needles, 23, 7, ({ n, seed, radius, height, reach }, x, y) => {
     directions.push(n.x, n.y, n.z);
     cells.push(x, y, height);
     seeds.push(seed, radius, reach);

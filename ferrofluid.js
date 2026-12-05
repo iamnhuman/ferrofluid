@@ -1,6 +1,7 @@
 import {
   DepthTexture,
   GLSL3,
+  HalfFloatType,
   LinearFilter,
   LinearMipmapLinearFilter,
   Mesh,
@@ -11,7 +12,9 @@ import {
   RawShaderMaterial,
   RedFormat,
   RGFormat,
+  RGBAFormat,
   Scene,
+  UnsignedByteType,
   Vector2,
   Vector3,
   Vector4,
@@ -20,7 +23,7 @@ import {
 } from "./vendor/three.module.min.js";
 import { createCellSurface, sphereMesh } from "./geometry.js";
 import { createSurfaceField } from "./surface-field.js";
-import { apertureFragment, aperturePairs, apertureRowsFragment, cellsFragment, cellsVertex, defocusFragment, lensFragment, liquidFragment, peakVertex, sphereVertex, studioFragment, studioVertex, waterFragment } from "./shaders.js";
+import { apertureFragment, aperturePairs, apertureRowsFragment, cellsFragment, cellsVertex, defocusFragment, lensFragment, liquidFragment, narrowFocusRadius, peakVertex, sphereVertex, studioFragment, studioVertex, waterFragment } from "./shaders.js";
 
 // Low and high registers are interleaved across the pool. Each meniscus has
 // its own mechanical response and sensitivity to the attack of a note.
@@ -65,9 +68,16 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     depthTexture: new DepthTexture(1, 1),
     samples: Math.min(renderer.capabilities.maxSamples, 4),
   });
-  const layers = new WebGLRenderTarget(1, 1, { count: 4, depthBuffer: false });
-  const blurred = new WebGLRenderTarget(1, 1, { count: 3, depthBuffer: false });
+  // Two half floats store monochrome radiance and coverage in four bytes.
+  // Keep the faint end of a defocused reflection through both filter passes.
+  const linearAperture = renderer.extensions.has("EXT_color_buffer_float");
+  const apertureTarget = linearAperture ? { format: RGFormat, type: HalfFloatType, depthBuffer: false } : { depthBuffer: false };
+  const layers = new WebGLRenderTarget(1, 1, { ...apertureTarget, count: 4 });
+  if (linearAperture) layers.textures[0].format = RGBAFormat; // The second pair holds the narrow exposure.
+  const narrowFilm = linearAperture ? null : new WebGLRenderTarget(1, 1, apertureTarget);
+  const blurred = new WebGLRenderTarget(1, 1, { ...apertureTarget, count: 3 });
   blurred.textures[2].format = RGFormat;
+  blurred.textures[2].type = UnsignedByteType;
   const pixel = new Vector2(1, 1);
   const radii = new Vector2();
   const filmExtent = new Vector2();
@@ -92,21 +102,30 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     pass.add(quad);
     return pass;
   }
-  const separateFocus = screenPass(defocusFragment, optics);
+  const apertureDefine = linearAperture ? "#define LINEAR_APERTURE\n" : "";
+  const separateFocus = screenPass(apertureDefine + defocusFragment, optics);
+  const narrowDefine = "#define NARROW_FOCUS\n";
+  const separateNarrow = narrowFilm && screenPass(narrowDefine + defocusFragment, optics);
+  const narrowKernel = { value: new Float32Array(2*(aperturePairs+1)) };
   function apertureRows(band) {
-    const target = new WebGLRenderTarget(1, 1, { count: 3, depthBuffer: false });
+    const withNarrow = band === 0;
+    const target = new WebGLRenderTarget(1, 1, { ...apertureTarget, count: withNarrow ? 4 : 3 });
     target.textures[2].format = RedFormat;
+    target.textures[2].type = UnsignedByteType;
     const kernel = { value: new Float32Array(2*(aperturePairs+1)) };
-    const pass = screenPass(apertureRowsFragment, { uKernel: kernel, uPixel: optics.uPixel, uPicture: optics.uPicture,
+    const pass = screenPass(apertureDefine + (withNarrow ? narrowDefine : "") + apertureRowsFragment, {
+      uKernel: kernel, uNarrow: narrowKernel, uNarrowFilm: { value: narrowFilm?.texture },
+      uPixel: optics.uPixel, uPicture: optics.uPicture,
       uFar: { value: layers.textures[band] }, uNear: { value: layers.textures[band+2] } });
     return { target, pass, kernel };
   }
   const middleRows = apertureRows(0), wideRows = apertureRows(1);
-  const blurAperture = screenPass(apertureFragment, { uMiddle: middleRows.kernel, uWide: wideRows.kernel,
+  const blurAperture = screenPass(apertureDefine + apertureFragment, { uMiddle: middleRows.kernel, uWide: wideRows.kernel,
+    uNarrow: narrowKernel, uNarrowRow: { value: middleRows.target.textures[3] },
     uFarMiddle: { value: middleRows.target.textures[0] }, uNearMiddle: { value: middleRows.target.textures[1] },
     uMaskMiddle: { value: middleRows.target.textures[2] }, uFarWide: { value: wideRows.target.textures[0] },
     uNearWide: { value: wideRows.target.textures[1] }, uMaskWide: { value: wideRows.target.textures[2] } });
-  const shot = screenPass(lensFragment, { ...optics, uStudio: studio, uLayered: layered,
+  const shot = screenPass(apertureDefine + lensFragment, { ...optics, uStudio: studio, uLayered: layered,
     uFarFilm: { value: blurred.textures[0] }, uNearFilm: { value: blurred.textures[1] }, uMasks: { value: blurred.textures[2] } });
 
   const pointer = new Vector2();
@@ -571,6 +590,10 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     if (layered.value) {
       renderer.setRenderTarget(layers);
       renderer.render(separateFocus,camera);
+      if (separateNarrow) {
+        renderer.setRenderTarget(narrowFilm);
+        renderer.render(separateNarrow,camera);
+      }
       renderer.setRenderTarget(middleRows.target);
       renderer.render(middleRows.pass,camera);
       renderer.setRenderTarget(wideRows.target);
@@ -589,6 +612,7 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
   }
 
   function updateAperture() {
+    setApertureKernel(narrowKernel.value,narrowFocusRadius*film.height/1800);
     setApertureKernel(middleRows.kernel.value,radii.x*film.height/1800);
     setApertureKernel(wideRows.kernel.value,radii.y*film.height/1800);
   }
@@ -636,6 +660,7 @@ export function createFerrofluid(canvas, { readSpectrum, onStatus }) {
     renderer.setSize(width, height, false);
     film.setSize(Math.max(1,Math.floor(width*filmRatio)),Math.max(1,Math.floor(height*filmRatio)));
     layers.setSize(Math.ceil(film.width/2),Math.ceil(film.height/2));
+    narrowFilm?.setSize(layers.width,layers.height);
     middleRows.target.setSize(layers.width,layers.height);
     wideRows.target.setSize(layers.width,layers.height);
     blurred.setSize(layers.width,layers.height);
